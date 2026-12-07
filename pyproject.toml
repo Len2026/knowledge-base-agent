@@ -1,0 +1,17 @@
+[project]
+name = "knowledge-base-agent"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi==0.165.1",
+    "flagembedding==1.4.2",
+    "httpx==0.29.0",
+    "langchain==1.5.2",
+    "langchain-openai==1.8.6",
+    "langgraph==1.2.25",
+    "pydantic==2.14.4",
+    "pymilvus==3.0.4",
+    "pymongo==4.20.2",
+]
