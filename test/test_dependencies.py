@@ -1,20 +1,25 @@
-"""P0 依赖验证测试（只测依赖，不测业务）。
+"""
+P0 依赖验证测试（只测依赖，不测业务）。
 
 运行方式（项目根目录）：
-    uv add --dev pytest==9.2.0
-    uv run pytest tests/test_dependencies.py -v
-    # BGE 模型加载默认不跑，手动跑：
-    uv run pytest tests/test_dependencies.py -v -m slow
+
+    # 执行常规依赖测试
+    uv run pytest test/test_dependencies.py -v
+
+    # 单独执行耗时较长的模型推理测试
+    uv run pytest test/test_dependencies.py -v -m slow
 
 说明：
-- 版本断言以 dependencies.md 的候选值为准。
-- MongoDB / Milvus 没有配置连接串时自动跳过，不算失败。
-- BGE 加载要下载模型、耗时较长，标为 slow，默认不跑。
+- 验证核心依赖的安装版本与导入能力。
+- MongoDB / Milvus 未配置连接串时自动跳过。
+- BGE 模型测试耗时较长，默认不执行。
+- 依赖版本以本地验证通过后的项目配置为准。
 """
 
 import os
 
 import pytest
+import importlib
 
 # 候选版本（dependencies.md，查询日期 2026-12-05）
 EXPECTED_VERSIONS = {
@@ -27,6 +32,7 @@ EXPECTED_VERSIONS = {
     "pymilvus": "3.0.4",
     "FlagEmbedding": "1.4.2",
     "httpx": "0.29.0",
+    "python-dotenv": "dotenv",
 }
 
 
@@ -37,9 +43,22 @@ def _version(package: str) -> str:
 
 
 @pytest.mark.parametrize("package,expected", EXPECTED_VERSIONS.items())
-def test_package_version(package, expected):
-    """每个 P0 包都能 import，且版本号等于候选值。"""
-    assert _version(package) == expected, f"{package} 实际版本与候选值不一致"
+def test_package_version(package: str, expected: str) -> None:
+    """验证每个 P0 依赖的实际安装版本。"""
+    actual = _version(package)
+
+    assert actual == expected, (
+        f"{package} 版本不一致："
+        f"期望 {expected}，实际 {actual}"
+    )
+
+@pytest.mark.parametrize("package,module", IMPORT_MODULES.items())
+def test_package_import(package: str, module: str) -> None:
+    """验证 P0 核心依赖可以正常导入。"""
+    try:
+        importlib.import_module(module)
+    except Exception as exc:
+        pytest.fail(f"{package} 导入失败：{exc}")
 
 
 def test_langgraph_minimal_graph():

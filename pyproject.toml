@@ -14,12 +14,34 @@ dependencies = [
     "pydantic==2.14.4",
     "pymilvus==3.0.4",
     "pymongo==4.20.2",
+    "python-dotenv==1.2.4",
 ]
 
 [dependency-groups]
 dev = [
+    "mypy==2.4.1",
     "pytest==9.2.0",
+    "ruff==0.17.6",
 ]
 [tool.pytest.ini_options]
 markers = ["slow: 需要下载模型、耗时较长的测试"]
 addopts = "-m 'not slow'"
+
+# 静态类型检查
+[tool.mypy]
+python_version = "3.11"
+check_untyped_defs = true
+warn_return_any = true
+warn_unused_configs = true
+
+# 代码规范与格式化
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
