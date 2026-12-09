@@ -15,3 +15,11 @@ dependencies = [
     "pymilvus==3.0.4",
     "pymongo==4.20.2",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+]
+[tool.pytest.ini_options]
+markers = ["slow: 需要下载模型、耗时较长的测试"]
+addopts = "-m 'not slow'"
