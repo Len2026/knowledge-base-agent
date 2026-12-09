@@ -18,6 +18,7 @@ P0 依赖验证测试（只测依赖，不测业务）。
 
 import importlib
 import os
+from typing import Any
 
 import pytest
 
@@ -98,10 +99,11 @@ def test_langgraph_minimal_graph():
 def test_chatopenai_construction_no_request():
     """ChatOpenAI 能构造 deepseek-flash 适配器，不发起真实请求。"""
     from langchain_openai import ChatOpenAI
+    from pydantic import SecretStr
 
     model = ChatOpenAI(
         model="deepseek-flash",
-        api_key="placeholder",
+        api_key=SecretStr("placeholder"),
         base_url="https://api.deepseek.com",
     )
     assert type(model).__name__ == "ChatOpenAI"
@@ -114,7 +116,7 @@ def test_mongodb_ping():
     """MongoDB 真实连通：ping 返回 ok: 1。"""
     from pymongo import MongoClient
 
-    client = MongoClient(os.environ["MONGODB_URI"], serverSelectionTimeoutMS=5000)
+    client = MongoClient[dict[str, Any]](os.environ["MONGODB_URI"], serverSelectionTimeoutMS=5000)
     result = client.admin.command("ping")
     assert result.get("ok") == 1
 

@@ -45,3 +45,12 @@ select = ["E", "F", "I", "W"]
 [tool.ruff.format]
 quote-style = "double"
 indent-style = "space"
+
+[[tool.mypy.overrides]]
+module = [
+    "pymilvus",
+    "pymilvus.*",
+    "FlagEmbedding",
+    "FlagEmbedding.*",
+]
+ignore_missing_imports = true
