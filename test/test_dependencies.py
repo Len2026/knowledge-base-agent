@@ -16,12 +16,12 @@ P0 依赖验证测试（只测依赖，不测业务）。
 - 依赖版本以本地验证通过后的项目配置为准。
 """
 
+import importlib
 import os
 
 import pytest
-import importlib
 
-# 候选版本（dependencies.md，查询日期 2026-12-05）
+# P0 核心依赖版本
 EXPECTED_VERSIONS = {
     "langgraph": "1.2.25",
     "langchain": "1.5.2",
@@ -32,6 +32,20 @@ EXPECTED_VERSIONS = {
     "pymilvus": "3.0.4",
     "FlagEmbedding": "1.4.2",
     "httpx": "0.29.0",
+    "python-dotenv": "1.2.4",
+}
+
+# 安装包名与 Python 导入模块名的映射
+IMPORT_MODULES = {
+    "langgraph": "langgraph.graph",
+    "langchain": "langchain",
+    "langchain-openai": "langchain_openai",
+    "fastapi": "fastapi",
+    "pydantic": "pydantic",
+    "pymongo": "pymongo",
+    "pymilvus": "pymilvus",
+    "FlagEmbedding": "FlagEmbedding",
+    "httpx": "httpx",
     "python-dotenv": "dotenv",
 }
 
@@ -47,10 +61,8 @@ def test_package_version(package: str, expected: str) -> None:
     """验证每个 P0 依赖的实际安装版本。"""
     actual = _version(package)
 
-    assert actual == expected, (
-        f"{package} 版本不一致："
-        f"期望 {expected}，实际 {actual}"
-    )
+    assert actual == expected, f"{package} 版本不一致：期望 {expected}，实际 {actual}"
+
 
 @pytest.mark.parametrize("package,module", IMPORT_MODULES.items())
 def test_package_import(package: str, module: str) -> None:
@@ -107,16 +119,12 @@ def test_mongodb_ping():
     assert result.get("ok") == 1
 
 
-@pytest.mark.skipif(
-    not os.getenv("MILVUS_URI"), reason="未配置 MILVUS_URI，跳过 Milvus 连通测试"
-)
+@pytest.mark.skipif(not os.getenv("MILVUS_URI"), reason="未配置 MILVUS_URI，跳过 Milvus 连通测试")
 def test_milvus_list_collections():
     """Milvus 真实连通：能列出 Collection。"""
     from pymilvus import MilvusClient
 
-    client = MilvusClient(
-        uri=os.environ["MILVUS_URI"], token=os.getenv("MILVUS_TOKEN") or None
-    )
+    client = MilvusClient(uri=os.environ["MILVUS_URI"], token=os.getenv("MILVUS_TOKEN") or None)
     collections = client.list_collections()
     assert isinstance(collections, list)
 
@@ -129,37 +137,27 @@ def test_torch_info(capsys):
 
 
 @pytest.mark.slow
-@pytest.mark.skipif(
-    not os.getenv("BGE_M3"), reason="未配置 BGE_M3，跳过 BGE 模型加载测试"
-)
+@pytest.mark.skipif(not os.getenv("BGE_M3"), reason="未配置 BGE_M3，跳过 BGE 模型加载测试")
 def test_bge_m3_embedding():
     """BGE-M3 能加载并对一条中文文本生成向量（slow，手动跑）。"""
     import torch
     from FlagEmbedding import BGEM3FlagModel
 
     # 只有 CUDA 可用时才开半精度，CPU 跑 fp16 会失败
-    model = BGEM3FlagModel(
-        os.getenv("BGE_M3"), use_fp16=torch.cuda.is_available()
-    )
+    model = BGEM3FlagModel(os.getenv("BGE_M3"), use_fp16=torch.cuda.is_available())
     output = model.encode(["知识库检索测试"])
     assert output["dense_vecs"].shape[1] > 0
 
 
 @pytest.mark.slow
-@pytest.mark.skipif(
-    not os.getenv("BGE_RERANKER"), reason="未配置 BGE_RERANKER，跳过 Reranker 测试"
-)
+@pytest.mark.skipif(not os.getenv("BGE_RERANKER"), reason="未配置 BGE_RERANKER，跳过 Reranker 测试")
 def test_bge_reranker():
     """bge-reranker-v2-m3 能加载并对 query-document 打分（slow，手动跑）。"""
     import torch
     from FlagEmbedding import FlagReranker
 
-    reranker = FlagReranker(
-        os.getenv("BGE_RERANKER"), use_fp16=torch.cuda.is_available()
-    )
-    scores = reranker.compute_score(
-        [["什么是知识库？", "知识库是存储文档并支持检索的系统。"]]
-    )
+    reranker = FlagReranker(os.getenv("BGE_RERANKER"), use_fp16=torch.cuda.is_available())
+    scores = reranker.compute_score([["什么是知识库？", "知识库是存储文档并支持检索的系统。"]])
     # 单条打分可能返回 float 或单元素 list，两种都接受
     if isinstance(scores, (list, tuple)):
         assert len(scores) == 1
