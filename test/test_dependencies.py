@@ -36,6 +36,7 @@ EXPECTED_VERSIONS = {
     "python-dotenv": "1.2.4",
     "langchain-core": "1.9.2",
     "openai": "3.65.0",
+    "httpx2": "2.18.0",
 }
 
 # 安装包名与 Python 导入模块名的映射
@@ -52,6 +53,7 @@ IMPORT_MODULES = {
     "python-dotenv": "dotenv",
     "langchain-core": "langchain_core",
     "openai": "openai",
+    "httpx2": "httpx2",
 }
 
 
