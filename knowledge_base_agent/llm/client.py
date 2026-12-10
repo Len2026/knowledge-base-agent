@@ -3,8 +3,9 @@
 import logging
 from time import perf_counter
 
+from langchain_core.language_models import LanguageModelInput
 from langchain_core.messages import AIMessage, BaseMessage
-from langchain_openai import ChatOpenAI
+from langchain_core.runnables import Runnable
 from openai import (
     APIConnectionError,
     APIError,
@@ -54,7 +55,10 @@ def _map_api_error(exc: APIError) -> LLMError:
 class LLMClient:
     """统一的大语言模型调用客户端。"""
 
-    def __init__(self, model: ChatOpenAI) -> None:
+    def __init__(
+        self,
+        model: Runnable[LanguageModelInput, BaseMessage],
+    ) -> None:
         self._model = model
 
     def invoke(
