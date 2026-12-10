@@ -12,6 +12,7 @@ dependencies = [
     "langchain-core==1.9.2",
     "langchain-openai==1.8.6",
     "langgraph==1.2.25",
+    "openai==3.65.0",
     "pydantic==2.14.4",
     "pymilvus==3.0.4",
     "pymongo==4.20.2",
