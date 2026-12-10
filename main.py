@@ -16,13 +16,23 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 def get_app_version() -> str:
     """从项目配置文件读取应用版本。"""
 
-    with (PROJECT_ROOT / "pyproject.toml").open("rb") as file:
-        data = tomllib.load(file)
+    try:
+        with (PROJECT_ROOT / "pyproject.toml").open("rb") as file:
+            data = tomllib.load(file)
 
-    version = data["project"]["version"]
+        version = data["project"]["version"]
 
-    if not isinstance(version, str):
-        raise ConfigurationError("项目版本号配置不合法")
+    except (OSError, tomllib.TOMLDecodeError, KeyError, TypeError) as exc:
+        raise ConfigurationError(
+            message="无法读取项目版本配置",
+            code="INVALID_APP_VERSION",
+        ) from exc
+
+    if not isinstance(version, str) or not version.strip():
+        raise ConfigurationError(
+            message="项目版本号配置不合法",
+            code="INVALID_APP_VERSION",
+        )
 
     return version
 

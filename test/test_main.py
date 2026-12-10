@@ -1,7 +1,6 @@
 """应用启动入口测试。"""
 
 import logging
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -13,31 +12,7 @@ from knowledge_base_agent.config.settings import (
 )
 from knowledge_base_agent.core.exceptions import ConfigurationError
 
-
-@pytest.fixture(autouse=True)
-def restore_logger() -> Iterator[None]:
-    """测试结束后恢复应用 Logger 状态。"""
-
-    logger = logging.getLogger("knowledge_base_agent")
-
-    original_level = logger.level
-    original_propagate = logger.propagate
-    original_handlers = logger.handlers[:]
-
-    for handler in original_handlers:
-        logger.removeHandler(handler)
-
-    yield
-
-    for handler in logger.handlers[:]:
-        logger.removeHandler(handler)
-        handler.close()
-
-    for handler in original_handlers:
-        logger.addHandler(handler)
-
-    logger.setLevel(original_level)
-    logger.propagate = original_propagate
+pytestmark = pytest.mark.usefixtures("restore_logger")
 
 
 def test_get_app_version(
@@ -145,3 +120,46 @@ def test_main_does_not_log_secrets(
     assert exit_code == 0
     assert "test-secret-key" not in output
     assert "test-password" not in output
+
+
+def test_missing_project_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证项目配置文件缺失。"""
+
+    monkeypatch.setattr(app_main, "PROJECT_ROOT", tmp_path)
+
+    with pytest.raises(ConfigurationError) as exc_info:
+        app_main.get_app_version()
+
+    assert exc_info.value.code == "INVALID_APP_VERSION"
+    assert isinstance(exc_info.value.__cause__, FileNotFoundError)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "[project",
+        "[project]\n",
+        "[project]\nversion = 123\n",
+        '[project]\nversion = ""\n',
+        '[project]\nversion = "   "\n',
+    ],
+)
+def test_invalid_version_config(
+    content: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证非法项目版本配置。"""
+
+    project_file = tmp_path / "pyproject.toml"
+    project_file.write_text(content, encoding="utf-8")
+
+    monkeypatch.setattr(app_main, "PROJECT_ROOT", tmp_path)
+
+    with pytest.raises(ConfigurationError) as exc_info:
+        app_main.get_app_version()
+
+    assert exc_info.value.code == "INVALID_APP_VERSION"

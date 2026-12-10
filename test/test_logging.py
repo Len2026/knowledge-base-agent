@@ -1,39 +1,13 @@
 """统一日志模块测试。"""
 
 import logging
-from collections.abc import Iterator
 
 import pytest
 
 from knowledge_base_agent.core.exceptions import ConfigurationError
 from knowledge_base_agent.core.logging import setup_logging
 
-
-@pytest.fixture(autouse=True)
-def restore_logger() -> Iterator[None]:
-    """测试结束后恢复应用 Logger 原有状态。"""
-
-    logger = logging.getLogger("knowledge_base_agent")
-
-    original_level = logger.level
-    original_propagate = logger.propagate
-    original_handlers = logger.handlers[:]
-
-    # 暂时分离原有 Handler，避免测试初始化时关闭它们。
-    for handler in original_handlers:
-        logger.removeHandler(handler)
-
-    yield
-
-    for handler in logger.handlers[:]:
-        logger.removeHandler(handler)
-        handler.close()
-
-    for handler in original_handlers:
-        logger.addHandler(handler)
-
-    logger.setLevel(original_level)
-    logger.propagate = original_propagate
+pytestmark = pytest.mark.usefixtures("restore_logger")
 
 
 def test_setup_logging() -> None:
