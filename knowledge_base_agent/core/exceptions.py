@@ -23,3 +23,14 @@ class ConfigurationError(AppError):
         code: str = "CONFIGURATION_ERROR",
     ) -> None:
         super().__init__(message=message, code=code)
+
+
+class LLMError(AppError):
+    """大语言模型调用或响应处理异常。"""
+
+    def __init__(
+        self,
+        message: str,
+        code: str = "LLM_ERROR",
+    ) -> None:
+        super().__init__(message=message, code=code)

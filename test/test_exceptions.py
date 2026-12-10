@@ -5,6 +5,7 @@ import pytest
 from knowledge_base_agent.core.exceptions import (
     AppError,
     ConfigurationError,
+    LLMError,
 )
 
 
@@ -62,3 +63,64 @@ def test_exception_chaining() -> None:
             raise ConfigurationError("配置类型错误") from exc
 
     assert isinstance(exc_info.value.__cause__, ValueError)
+
+
+def test_llm_error() -> None:
+    """验证 LLM 异常的默认属性。"""
+
+    error = LLMError("模型调用失败")
+
+    assert error.message == "模型调用失败"
+    assert error.code == "LLM_ERROR"
+    assert str(error) == "模型调用失败"
+
+
+def test_llm_error_custom_code() -> None:
+    """验证 LLM 异常支持具体错误标识。"""
+
+    error = LLMError(
+        message="模型请求超时",
+        code="LLM_TIMEOUT",
+    )
+
+    assert error.message == "模型请求超时"
+    assert error.code == "LLM_TIMEOUT"
+
+
+def test_llm_error_inheritance() -> None:
+    """验证 LLM 异常的继承关系。"""
+
+    error = LLMError("模型调用失败")
+
+    assert isinstance(error, AppError)
+    assert isinstance(error, Exception)
+    assert not isinstance(error, ConfigurationError)
+
+
+def test_llm_error_can_be_caught() -> None:
+    """验证公共异常基类能够捕获 LLM 异常。"""
+
+    with pytest.raises(AppError) as exc_info:
+        raise LLMError(
+            message="模型认证失败",
+            code="LLM_AUTH_ERROR",
+        )
+
+    assert exc_info.value.code == "LLM_AUTH_ERROR"
+    assert exc_info.value.message == "模型认证失败"
+
+
+def test_llm_error_chaining() -> None:
+    """验证 LLM 异常能够保留原始错误原因。"""
+
+    with pytest.raises(LLMError) as exc_info:
+        try:
+            raise TimeoutError("模拟网络超时")
+        except TimeoutError as exc:
+            raise LLMError(
+                message="模型请求超时",
+                code="LLM_TIMEOUT",
+            ) from exc
+
+    assert exc_info.value.code == "LLM_TIMEOUT"
+    assert isinstance(exc_info.value.__cause__, TimeoutError)
