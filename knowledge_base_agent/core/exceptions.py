@@ -34,3 +34,14 @@ class LLMError(AppError):
         code: str = "LLM_ERROR",
     ) -> None:
         super().__init__(message=message, code=code)
+
+
+class ToolError(AppError):
+    """工具注册、参数校验或执行异常。"""
+
+    def __init__(
+        self,
+        message: str,
+        code: str = "TOOL_ERROR",
+    ) -> None:
+        super().__init__(message=message, code=code)

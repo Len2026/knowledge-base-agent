@@ -6,6 +6,7 @@ from knowledge_base_agent.core.exceptions import (
     AppError,
     ConfigurationError,
     LLMError,
+    ToolError,
 )
 
 
@@ -124,3 +125,64 @@ def test_llm_error_chaining() -> None:
 
     assert exc_info.value.code == "LLM_TIMEOUT"
     assert isinstance(exc_info.value.__cause__, TimeoutError)
+
+
+def test_tool_error() -> None:
+    """验证工具异常的默认属性。"""
+
+    error = ToolError("工具操作失败")
+
+    assert error.message == "工具操作失败"
+    assert error.code == "TOOL_ERROR"
+    assert str(error) == "工具操作失败"
+
+
+def test_tool_error_custom_code() -> None:
+    """验证工具异常支持自定义错误标识。"""
+
+    error = ToolError(
+        message="工具不存在",
+        code="TOOL_NOT_FOUND",
+    )
+
+    assert error.message == "工具不存在"
+    assert error.code == "TOOL_NOT_FOUND"
+
+
+def test_tool_error_inheritance() -> None:
+    """验证工具异常的继承关系与职责边界。"""
+
+    error = ToolError("工具执行失败")
+
+    assert isinstance(error, AppError)
+    assert isinstance(error, Exception)
+    assert not isinstance(error, ConfigurationError)
+    assert not isinstance(error, LLMError)
+
+
+def test_tool_error_can_be_caught() -> None:
+    """验证公共异常基类能够捕获工具异常。"""
+
+    with pytest.raises(AppError) as exc_info:
+        raise ToolError(
+            message="工具名称重复",
+            code="TOOL_ALREADY_REGISTERED",
+        )
+
+    assert exc_info.value.code == "TOOL_ALREADY_REGISTERED"
+
+
+def test_tool_error_chaining() -> None:
+    """验证工具异常能够保留底层异常原因。"""
+
+    with pytest.raises(ToolError) as exc_info:
+        try:
+            raise ValueError("模拟工具参数错误")
+        except ValueError as exc:
+            raise ToolError(
+                message="工具参数不合法",
+                code="INVALID_TOOL_ARGUMENTS",
+            ) from exc
+
+    assert exc_info.value.code == "INVALID_TOOL_ARGUMENTS"
+    assert isinstance(exc_info.value.__cause__, ValueError)
