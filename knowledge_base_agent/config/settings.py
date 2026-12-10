@@ -33,7 +33,7 @@ class AppSettings(BaseConfig):
 
 
 class LLMSettings(BaseConfig):
-    """LLM 通用配置。"""
+    """llm 通用配置。"""
 
     provider: Literal["deepseek", "qwen"] = "deepseek"
     temperature: float = Field(default=0.3, ge=0, le=2)

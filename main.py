@@ -54,7 +54,7 @@ def main() -> int:
         logger.info("Application: %s", settings.app.name)
         logger.info("Version: %s", version)
         logger.info("Environment: %s", settings.app.env)
-        logger.info("LLM provider: %s", settings.llm.provider)
+        logger.info("llm provider: %s", settings.llm.provider)
         logger.info("Application configuration loaded")
         logger.info("Bootstrap completed")
 

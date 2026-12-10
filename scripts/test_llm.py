@@ -20,7 +20,7 @@ from knowledge_base_agent.core.logging import setup_logging
 from knowledge_base_agent.llm.client import LLMClient
 from knowledge_base_agent.llm.factory import create_chat_model
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("knowledge_base_agent.scripts.test_llm")
 
 SYSTEM_PROMPT = "你是一名知识库助手，请使用简洁的中文回答问题。"
 
