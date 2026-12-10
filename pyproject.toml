@@ -9,6 +9,7 @@ dependencies = [
     "flagembedding==1.4.2",
     "httpx==0.29.0",
     "langchain==1.5.2",
+    "langchain-core==1.9.2",
     "langchain-openai==1.8.6",
     "langgraph==1.2.25",
     "pydantic==2.14.4",

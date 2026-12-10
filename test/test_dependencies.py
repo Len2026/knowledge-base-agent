@@ -34,6 +34,7 @@ EXPECTED_VERSIONS = {
     "FlagEmbedding": "1.4.2",
     "httpx": "0.29.0",
     "python-dotenv": "1.2.4",
+    "langchain-core": "1.9.2",
 }
 
 # 安装包名与 Python 导入模块名的映射
@@ -48,6 +49,7 @@ IMPORT_MODULES = {
     "FlagEmbedding": "FlagEmbedding",
     "httpx": "httpx",
     "python-dotenv": "dotenv",
+    "langchain-core": "langchain_core",
 }
 
 
