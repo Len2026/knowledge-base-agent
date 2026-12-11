@@ -45,3 +45,14 @@ class ToolError(AppError):
         code: str = "TOOL_ERROR",
     ) -> None:
         super().__init__(message=message, code=code)
+
+
+class AgentError(AppError):
+    """Agent 状态、流程控制或执行结果异常。"""
+
+    def __init__(
+        self,
+        message: str,
+        code: str = "AGENT_ERROR",
+    ) -> None:
+        super().__init__(message=message, code=code)

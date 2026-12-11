@@ -3,6 +3,7 @@
 import pytest
 
 from knowledge_base_agent.core.exceptions import (
+    AgentError,
     AppError,
     ConfigurationError,
     LLMError,
@@ -186,3 +187,69 @@ def test_tool_error_chaining() -> None:
 
     assert exc_info.value.code == "INVALID_TOOL_ARGUMENTS"
     assert isinstance(exc_info.value.__cause__, ValueError)
+
+
+def test_agent_error() -> None:
+    """AE01：验证 AgentError 的默认属性。"""
+
+    error = AgentError("Agent 执行失败")
+
+    assert error.message == "Agent 执行失败"
+    assert error.code == "AGENT_ERROR"
+    assert str(error) == "Agent 执行失败"
+
+
+def test_agent_error_custom_code() -> None:
+    """AE02：验证 AgentError 支持具体错误标识。"""
+
+    error = AgentError(
+        message="Agent 输入不合法",
+        code="INVALID_AGENT_CONTEXT",
+    )
+
+    assert error.message == "Agent 输入不合法"
+    assert error.code == "INVALID_AGENT_CONTEXT"
+
+
+def test_agent_error_inheritance() -> None:
+    """AE03：验证 AgentError 的继承关系与职责边界。"""
+
+    error = AgentError("Agent 状态不合法")
+
+    assert isinstance(error, AppError)
+    assert isinstance(error, Exception)
+
+    assert not isinstance(error, ConfigurationError)
+    assert not isinstance(error, LLMError)
+    assert not isinstance(error, ToolError)
+
+
+def test_agent_error_can_be_caught() -> None:
+    """AE04：验证公共异常基类能够捕获 AgentError。"""
+
+    with pytest.raises(AppError) as exc_info:
+        raise AgentError(
+            message="Agent 输入不合法",
+            code="INVALID_AGENT_CONTEXT",
+        )
+
+    assert exc_info.value.code == "INVALID_AGENT_CONTEXT"
+    assert exc_info.value.message == "Agent 输入不合法"
+
+
+def test_agent_error_chaining() -> None:
+    """AE05：验证 AgentError 能够保留原始异常对象。"""
+
+    original_error = ValueError("模拟 Agent 状态错误")
+
+    with pytest.raises(AgentError) as exc_info:
+        try:
+            raise original_error
+        except ValueError as exc:
+            raise AgentError(
+                message="Agent 状态不合法",
+                code="INVALID_AGENT_STATE",
+            ) from exc
+
+    assert exc_info.value.code == "INVALID_AGENT_STATE"
+    assert exc_info.value.__cause__ is original_error
