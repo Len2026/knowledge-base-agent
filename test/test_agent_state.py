@@ -1,7 +1,6 @@
 """Agent 状态、消息 Reducer 与基础运行契约测试。"""
 
 from collections.abc import Sequence
-
 from typing import Annotated, cast, get_type_hints
 from uuid import UUID
 
@@ -10,9 +9,9 @@ from langchain_core.messages import (
     AIMessage,
     BaseMessage,
     HumanMessage,
+    MessageLikeRepresentation,
     SystemMessage,
     ToolMessage,
-    MessageLikeRepresentation,
 )
 from langgraph.graph.message import add_messages
 
