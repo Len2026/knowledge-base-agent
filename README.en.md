@@ -1,85 +1,243 @@
-# knowledge-base-agent
+# Knowledge Base Agent
 
-> 一句话描述你的项目
+English | [简体中文](README.md)
 
-## 📝 项目简介
+A personal knowledge-base-centered AI agent project built with Python, LangChain, and LangGraph. It is being developed incrementally to support LLM conversations, tool calling, knowledge retrieval, and session management.
 
-详细介绍你的项目:
-- 解决什么问题？
-- 有什么特色功能？
-- 适用于什么场景？
+> Current version: 0.1.0  
+> Development status: Stage 3 completed. The P0 minimum viable product is still under development.
 
-## ✨ 核心功能
+## Overview
 
-- [ ] 功能1:描述
-- [ ] 功能2:描述
-- [ ] 功能3:描述
+Knowledge Base Agent is designed for personal knowledge management and intelligent question answering. Its goal is to build an AI agent capable of understanding user queries, selecting tools, retrieving relevant documents, and providing source citations.
 
-## 🛠️ 技术栈
+The project follows an incremental development approach, starting with application infrastructure and unified LLM invocation before moving toward agent workflows, knowledge retrieval, and API services.
 
-- Agents框架
-- 使用的智能体范式（如ReAct、Plan-and-Solve等）
-- 使用的工具和API
-- 其他依赖库
+## Implemented Features
 
-## 🚀 快速开始
+- [x] Application configuration, unified exceptions, and logging
+- [x] Basic agent interfaces
+- [x] Unified DeepSeek and Qwen invocation
+- [x] Synchronous, asynchronous, and multi-turn messaging
+- [x] Structured tool definitions and strict argument validation
+- [x] ToolRegistry for tool registration and lookup
+- [x] Model tool binding and Runnable compatibility
+- [x] ToolExecutor for tool execution and result formatting
+- [x] SingleToolRunner for single-tool calling loops
+- [x] Live tool calling verification with execution evidence
+- [x] Per-request and accumulated token usage statistics
+- [x] Automated testing and code quality checks
 
-### 环境要求
+## Technology Stack
 
-- Python 3.10+
-- 其他要求
+| Category | Technology |
+|---|---|
+| Language | Python 3.11 |
+| Dependency management | uv |
+| LLM framework | LangChain |
+| Agent orchestration | LangGraph (production workflow pending) |
+| Model providers | DeepSeek, Qwen |
+| Data validation | Pydantic |
+| HTTP clients | httpx, httpx2 |
+| API framework | FastAPI (business endpoints pending) |
+| Business database | MongoDB (connectivity verified, business layer pending) |
+| Vector database | Milvus (connectivity verified, retrieval layer pending) |
+| Testing | pytest |
+| Code quality | Ruff, mypy |
 
-### 安装依赖
+## Project Structure
 
+```text
+knowledge-base-agent/
+├── knowledge_base_agent/
+│   ├── agent/          # Basic agent interfaces
+│   ├── config/         # Application configuration
+│   ├── core/           # Exceptions, logging, and infrastructure
+│   ├── llm/            # Model factory and unified LLM invocation
+│   └── tools/          # Tool registry, execution, and calling loop
+├── scripts/            # Standalone verification scripts
+├── test/               # Automated tests
+├── .env.example        # Environment configuration template
+├── main.py             # Application bootstrap
+├── pyproject.toml      # Project configuration and dependencies
+└── uv.lock             # Dependency lock file
+```
 
-pip install -r requirements.txt
+## Getting Started
 
+### 1. Requirements
 
-### 配置API密钥
+- Python 3.11
+- uv
+- Git
 
+### 2. Clone the Repository
 
-# 创建.env文件
+```bash
+git clone https://github.com/Len2026/knowledge-base-agent.git
+cd knowledge-base-agent
+```
+
+### 3. Install Dependencies
+
+```bash
+uv sync --locked
+```
+
+### 4. Configure Environment Variables
+
+Windows PowerShell:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Linux / macOS:
+
+```bash
 cp .env.example .env
+```
 
-# 编辑.env文件，填入你的API密钥
+Configure the API keys, model names, and base URLs according to your model provider.
 
+DeepSeek:
 
-### 运行项目
+```dotenv
+LLM_PROVIDER=deepseek
+DEEPSEEK_API_KEY=
+DEEPSEEK_MODEL=deepseek-flash
+DEEPSEEK_BASE_URL=https://api.deepseek.com
+```
 
+Qwen:
 
-# 启动Jupyter Notebook
-jupyter lab
+```dotenv
+DASHSCOPE_API_KEY=
+QWEN_MODEL=qwen4-max
+DASHSCOPE_BASE_URL=
+```
 
-# 打开main.ipynb并运行
+Once both providers are configured, switch between them by changing only `LLM_PROVIDER`.
 
+Never commit a `.env` file containing real API keys.
 
-## 📖 使用示例
+### 5. Initialize the Application
 
-展示如何使用你的项目，最好包含代码示例和运行结果。
+```bash
+uv run python main.py
+```
 
-## 🎯 项目亮点
+The current entry point initializes application configuration and infrastructure. A production API server has not yet been implemented.
 
-- 亮点1:说明
-- 亮点2:说明
-- 亮点3:说明
+## LLM Verification
 
-## 📊 性能评估
+Initialization check without sending a live model request:
 
-如果有评估结果，展示在这里:
-- 准确率:XX%
-- 响应时间:XX秒
-- 其他指标
+```bash
+uv run python -m scripts.test_llm
+```
 
-## 🔮 未来计划
+Live synchronous invocation:
 
-- [ ] 待实现的功能1
-- [ ] 待实现的功能2
-- [ ] 待优化的部分
+```bash
+uv run python -m scripts.test_llm --mode sync
+```
 
+Live asynchronous invocation:
 
+```bash
+uv run python -m scripts.test_llm --mode async
+```
 
-## 📄 许可证
+Multi-turn conversation verification:
 
-MIT License
+```bash
+uv run python -m scripts.test_llm --mode multi
+```
 
+## Tool Calling Verification
 
+Default initialization check:
+
+```bash
+uv run python -m scripts.test_tool_calling
+```
+
+Verify a direct response from a tool-bound model:
+
+```bash
+uv run python -m scripts.test_tool_calling --mode direct --execution sync
+```
+
+Verify live single-tool calling:
+
+```bash
+uv run python -m scripts.test_tool_calling --mode tool --execution sync
+```
+
+Verify asynchronous tool calling:
+
+```bash
+uv run python -m scripts.test_tool_calling --mode tool --execution async
+```
+
+The default check mode does not send live model requests. Explicit direct, tool, and live LLM invocation modes access the configured model API and may incur charges.
+
+The tool calling verification script checks model tool requests, actual tool execution, message replay, final responses, and token usage.
+
+The add_numbers tool is intended solely for learning, automated testing, and tool calling verification. It is not a production knowledge-base tool.
+
+## Testing and Code Quality
+
+Stage 3 integration tests:
+
+```bash
+uv run pytest test/test_stage3_integration.py -v
+```
+
+Run the default test suite:
+
+```bash
+uv run pytest -v
+```
+
+The default test suite does not access live LLM APIs. Some dependency verification tests require configured local MongoDB and Milvus services. Slow model-loading tests are excluded by default.
+
+Code quality checks:
+
+```bash
+uv run ruff check .
+uv run ruff format --check .
+uv run mypy .
+uv lock --check
+uv pip check
+```
+
+## Development Roadmap
+
+| Stage | Description | Status |
+|---|---|---|
+| 0 | Technology selection and environment validation | Completed |
+| 1 | Project structure and infrastructure | Completed |
+| 2 | Unified LLM invocation layer | Completed |
+| 3 | Tool Calling and Tool Registry | Completed |
+| 4 | LangGraph single-agent loop | Planned |
+| 5A | Document ingestion | Planned |
+| 5B | Knowledge-base retrieval | Planned |
+| 6 | API and basic session management | Planned |
+
+## Current Limitations
+
+- Only a single-tool execution loop is supported. Multi-tool collaboration is not implemented.
+- The production LangGraph agent workflow is not yet available.
+- Document ingestion, knowledge retrieval, and source citations are not yet implemented.
+- Production FastAPI conversation endpoints and persistent session management are not yet available.
+- The project is under active development and has no formal release yet.
+
+## Development Milestones
+
+- `stage-1-complete`: Project structure and infrastructure
+- `stage-2-complete`: Unified LLM invocation layer
+- `stage-3-complete`: Tool Calling and Tool Registry
+
+Stage tags are development milestones rather than separate software releases.
