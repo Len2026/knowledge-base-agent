@@ -6,7 +6,11 @@ from knowledge_base_agent.core.exceptions import (
     AgentError,
     AppError,
     ConfigurationError,
+    DocumentError,
     LLMError,
+    MinerUError,
+    RepositoryError,
+    StorageError,
     ToolError,
 )
 
@@ -207,8 +211,8 @@ def test_agent_error_custom_code() -> None:
         code="INVALID_AGENT_CONTEXT",
     )
 
-    assert error.message == "Agent 输入不合法"
     assert error.code == "INVALID_AGENT_CONTEXT"
+    assert error.message == "Agent 输入不合法"
 
 
 def test_agent_error_inheritance() -> None:
@@ -253,3 +257,43 @@ def test_agent_error_chaining() -> None:
 
     assert exc_info.value.code == "INVALID_AGENT_STATE"
     assert exc_info.value.__cause__ is original_error
+
+
+def _assert_document_exception(
+    error_type: type[AppError], default_code: str, custom_code: str
+) -> None:
+    error = error_type("默认错误")
+    assert isinstance(error, AppError)
+    assert not isinstance(error, (ConfigurationError, LLMError, ToolError, AgentError))
+    assert error.code == default_code
+    assert error.message == str(error) == "默认错误"
+    original = RuntimeError("离线替身异常")
+    with pytest.raises(AppError) as exc_info:
+        try:
+            raise original
+        except RuntimeError as exc:
+            raise error_type("业务错误", code=custom_code) from exc
+    assert type(exc_info.value) is error_type
+    assert exc_info.value.code == custom_code
+    assert exc_info.value.message == "业务错误"
+    assert exc_info.value.__cause__ is original
+
+
+def test_document_error_contract() -> None:
+    """AX01：DocumentError 公共异常契约。"""
+    _assert_document_exception(DocumentError, "DOCUMENT_ERROR", "DOCUMENT_EMPTY")
+
+
+def test_storage_error_contract() -> None:
+    """AX02：StorageError 公共异常契约。"""
+    _assert_document_exception(StorageError, "STORAGE_ERROR", "STORAGE_WRITE_ERROR")
+
+
+def test_repository_error_contract() -> None:
+    """AX03：RepositoryError 公共异常契约。"""
+    _assert_document_exception(RepositoryError, "REPOSITORY_ERROR", "MONGO_WRITE_ERROR")
+
+
+def test_mineru_error_contract() -> None:
+    """AX04：MinerUError 公共异常契约。"""
+    _assert_document_exception(MinerUError, "MINERU_ERROR", "MINERU_POLL_TIMEOUT")

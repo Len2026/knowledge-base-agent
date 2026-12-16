@@ -56,3 +56,31 @@ class AgentError(AppError):
         code: str = "AGENT_ERROR",
     ) -> None:
         super().__init__(message=message, code=code)
+
+
+class DocumentError(AppError):
+    """文档输入、解析契约或业务状态异常。"""
+
+    def __init__(self, message: str, code: str = "DOCUMENT_ERROR") -> None:
+        super().__init__(message=message, code=code)
+
+
+class StorageError(AppError):
+    """本地存储及文件完整性异常。"""
+
+    def __init__(self, message: str, code: str = "STORAGE_ERROR") -> None:
+        super().__init__(message=message, code=code)
+
+
+class RepositoryError(AppError):
+    """文档仓储或持久化状态异常。"""
+
+    def __init__(self, message: str, code: str = "REPOSITORY_ERROR") -> None:
+        super().__init__(message=message, code=code)
+
+
+class MinerUError(AppError):
+    """MinerU 远程解析与产物处理异常。"""
+
+    def __init__(self, message: str, code: str = "MINERU_ERROR") -> None:
+        super().__init__(message=message, code=code)

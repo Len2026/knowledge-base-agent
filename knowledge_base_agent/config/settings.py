@@ -3,10 +3,10 @@
 import os
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Self
 
 from dotenv import dotenv_values
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
 
 from knowledge_base_agent.core.exceptions import ConfigurationError
 
@@ -62,6 +62,7 @@ class MongoSettings(BaseConfig):
 
     uri: SecretStr = SecretStr("")
     database: str = "knowledge_base_agent"
+    timeout_ms: int = Field(default=10000, gt=0)
 
 
 class MilvusSettings(BaseConfig):
@@ -70,6 +71,38 @@ class MilvusSettings(BaseConfig):
     uri: str = ""
     token: SecretStr = SecretStr("")
     collection: str = "knowledge_chunks"
+
+
+class DocumentSettings(BaseConfig):
+    """文档导入限制。"""
+
+    max_file_bytes: int = Field(default=52_428_800, gt=0)
+
+
+class MinerUSettings(BaseConfig):
+    """MinerU 精准解析配置；凭据由实际 PDF 调用边界校验。"""
+
+    api_token: SecretStr = SecretStr("")
+    base_url: str = "https://mineru.net/api/v4"
+    model_version: str = "vlm"
+    language: str = "ch"
+    connect_timeout: int = Field(default=10, gt=0)
+    read_timeout: int = Field(default=60, gt=0)
+    write_timeout: int = Field(default=60, gt=0)
+    pool_timeout: int = Field(default=10, gt=0)
+    poll_interval: int = Field(default=3, gt=0)
+    poll_timeout: int = Field(default=600, gt=0)
+    max_retries: int = Field(default=2, ge=0)
+    max_zip_bytes: int = Field(default=209_715_200, gt=0)
+    max_extracted_bytes: int = Field(default=536_870_912, gt=0)
+    max_zip_entries: int = Field(default=5000, gt=0)
+
+    @model_validator(mode="after")
+    def validate_poll_budget(self) -> Self:
+        """确保至少容纳一个轮询间隔。"""
+        if self.poll_interval > self.poll_timeout:
+            raise ValueError("轮询间隔不能大于轮询总时限")
+        return self
 
 
 class Settings(BaseConfig):
@@ -81,6 +114,8 @@ class Settings(BaseConfig):
     qwen: QwenSettings = Field(default_factory=QwenSettings)
     mongo: MongoSettings = Field(default_factory=MongoSettings)
     milvus: MilvusSettings = Field(default_factory=MilvusSettings)
+    document: DocumentSettings = Field(default_factory=DocumentSettings)
+    mineru: MinerUSettings = Field(default_factory=MinerUSettings)
 
 
 # 定位项目根目录，不依赖终端当前所在的目录。
@@ -138,6 +173,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
                         "MONGODB_DATABASE",
                         "knowledge_base_agent",
                     ),
+                    "timeout_ms": values.get("MONGODB_TIMEOUT_MS", "10000"),
                 },
                 "milvus": {
                     "uri": values.get("MILVUS_URI", ""),
@@ -146,6 +182,25 @@ def load_settings(env_file: Path | None = None) -> Settings:
                         "MILVUS_COLLECTION",
                         "knowledge_chunks",
                     ),
+                },
+                "document": {
+                    "max_file_bytes": values.get("DOCUMENT_MAX_FILE_BYTES", "52428800"),
+                },
+                "mineru": {
+                    "api_token": values.get("MINERU_API_TOKEN", ""),
+                    "base_url": values.get("MINERU_BASE_URL", "https://mineru.net/api/v4"),
+                    "model_version": values.get("MINERU_MODEL_VERSION", "vlm"),
+                    "language": values.get("MINERU_LANGUAGE", "ch"),
+                    "connect_timeout": values.get("MINERU_CONNECT_TIMEOUT", "10"),
+                    "read_timeout": values.get("MINERU_READ_TIMEOUT", "60"),
+                    "write_timeout": values.get("MINERU_WRITE_TIMEOUT", "60"),
+                    "pool_timeout": values.get("MINERU_POOL_TIMEOUT", "10"),
+                    "poll_interval": values.get("MINERU_POLL_INTERVAL", "3"),
+                    "poll_timeout": values.get("MINERU_POLL_TIMEOUT", "600"),
+                    "max_retries": values.get("MINERU_MAX_RETRIES", "2"),
+                    "max_zip_bytes": values.get("MINERU_MAX_ZIP_BYTES", "209715200"),
+                    "max_extracted_bytes": values.get("MINERU_MAX_EXTRACTED_BYTES", "536870912"),
+                    "max_zip_entries": values.get("MINERU_MAX_ZIP_ENTRIES", "5000"),
                 },
             }
         )
