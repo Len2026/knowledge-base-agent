@@ -5,7 +5,7 @@
 一个以个人知识库为核心的 AI Agent 项目，采用 Python、LangChain 和 LangGraph 技术体系，逐步实现大模型对话、工具调用、知识库检索与会话管理能力。
 
 > 当前版本：0.1.0  
-> 开发状态：阶段 4 已完成，P0 最小产品闭环仍在开发中。
+> 开发状态：阶段 5A 已完成，P0 最小产品闭环仍在开发中。
 
 ## 项目简介
 
@@ -33,6 +33,7 @@ Knowledge Base Agent 面向个人知识管理与智能问答场景，目标是�
 - [x] 同一 Agent 实例的顺序与并发请求状态隔离
 - [x] DeepSeek/Qwen 真实 Agent 验证与 AE1–AE7 工具调用证据链
 - [x] HTTP 协议边界至 AgentResult 的阶段集成测试
+- [x] 单文件导入、MongoDB 状态管理、指纹去重、失败重试和本地 Manifest V1 产物校验
 - [x] 自动化测试与工程质量检查
 
 ## 技术栈
@@ -47,7 +48,7 @@ Knowledge Base Agent 面向个人知识管理与智能问答场景，目标是�
 | 数据校验 | Pydantic |
 | HTTP 客户端 | httpx、httpx2 |
 | API 框架 | FastAPI（待实现业务接口） |
-| 业务数据库 | MongoDB（已验证连接，业务层待实现） |
+| 业务数据库 | MongoDB（文档元数据与导入状态） |
 | 向量数据库 | Milvus（已验证连接，检索层待实现） |
 | 自动化测试 | pytest |
 | 代码质量 | Ruff、mypy |
@@ -60,9 +61,11 @@ knowledge-base-agent/
 │   ├── agent/          # Agent 接口、状态、节点、路由、编译图与统一入口
 │   ├── config/         # 应用配置管理
 │   ├── core/           # 异常与日志等基础设施
+│   ├── documents/      # 文档模型、仓储、解析器、本地存储与导入服务
+│   ├── integrations/   # MinerU 客户端
 │   ├── llm/            # LLM 模型工厂与统一调用层
 │   └── tools/          # 工具注册、执行与调用闭环
-├── scripts/            # LLM、Tool Calling 与 Agent 独立验证脚本
+├── scripts/            # import_document.py 与 LLM、Tool Calling、Agent 验证脚本
 ├── test/               # 单元、图级与阶段集成测试
 ├── .env.example        # 环境变量配置示例
 ├── main.py             # 应用初始化入口
@@ -117,13 +120,13 @@ uv sync --locked
 Windows PowerShell：
 
 ```powershell
-Copy-Item .env.example .env
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
 Linux / macOS：
 
 ```bash
-cp .env.example .env
+cp -n .env.example .env
 ```
 
 根据实际模型服务填写 API Key、模型名称与 Base URL。
@@ -156,6 +159,61 @@ uv run python main.py
 ```
 
 当前入口用于应用配置与基础设施初始化，尚未启动正式 API 服务。
+
+## 文档导入（阶段 5A）
+
+在项目根目录运行，每次用 `--file` 指定一个本地 MD、TXT 或 PDF 文件。先配置可访问的 MongoDB。文本导入不需要 LLM、MinerU Token 或 Milvus。以下为 `.env` 示例，按实际环境填写，保留已有配置。
+
+```dotenv
+MONGODB_URI=mongodb://127.0.0.1:27017
+MONGODB_DATABASE=knowledge_base_agent
+MONGODB_TIMEOUT_MS=10000
+DEFAULT_USER_ID=default_user
+DATA_DIR=./data
+DOCUMENT_MAX_FILE_BYTES=52428800
+MINERU_API_TOKEN=
+```
+
+```powershell
+uv run python -m scripts.import_document --file '.\资料\知识库.md'
+uv run python -m scripts.import_document --file '.\资料\说明.txt'
+```
+
+PDF 会上传到 MinerU。仅对允许外发的文件设置 `MINERU_API_TOKEN` 并显式授权。默认服务地址为 `https://mineru.net/api/v4`，模型为 `vlm`，语言为 `ch`。默认轮询间隔 3 秒，轮询预算 600 秒，连接、读、写、连接池超时分别为 10、60、60、10 秒。完整配置与 ZIP 限额见 `.env.example`。
+
+```powershell
+uv run python -m scripts.import_document --file '.\资料\公开示例.pdf' --allow-remote-pdf
+```
+
+### 结果与重跑
+
+业务结果写到标准输出，每次一行 JSON。字段为 `outcome`、`document_id`、`file_name`、`status`、`attempt_count`、`parser`、`artifact_path`、`error_code`、`message`。在 PowerShell 中用 `ConvertFrom-Json` 解码中文，诊断信息走标准错误。参数错误和帮助由 argparse 处理。
+
+| 退出码 | 含义与操作 |
+|---|---|
+| 0 | `IMPORTED` 或 `SKIPPED_DUPLICATE`。重复件先校验已有产物，复用文档 ID 和尝试次数。 |
+| 1 | 输入、配置、解析、存储等失败。先检查 `error_code` 与实际状态。 |
+| 2 | 参数错误。检查 `--help`。 |
+| 3 | 状态冲突、需要显式重试或已完成人工恢复。 |
+| 4 | `MONGO_STATE_UNKNOWN`。先核对数据库与正式目录，避免盲目重试。 |
+| 130 | 用户中断。核对原进程和文档状态。 |
+
+单机固定用户。去重键为 `user_id + file_type + file_sha256`，摘要来自原始字节。同类型改名可复用，同名改内容会新建记录。生命周期为 `PENDING → PROCESSING → COMPLETED / FAILED`。遇到 `PROCESSING`，先确认原进程已停止，才可执行第一条。它仅将记录置为 `FAILED`。已有 `FAILED` 记录直接执行第二条。两种模式互斥，重试保留 ID 并增加尝试次数。PDF 重试需再次授权。
+
+```powershell
+uv run python -m scripts.import_document --file '.\资料\说明.txt' --recover-processing
+uv run python -m scripts.import_document --file '.\资料\说明.txt' --retry-failed
+```
+
+### 本地文件与 5B 交接
+
+MongoDB 的 `documents` 集合记录业务元数据，包括用户、原文件指纹、相对路径、状态、尝试、时间、错误、产物摘要和可选 MinerU 任务标识。首次导入建立指纹唯一索引和状态时间索引。原文件与解析结果保存在 `DATA_DIR` 下，相对目录从项目根解析。请同时备份数据库与本地文件，勿提交 `.env` 和 `data/`。
+
+- 原件在 `documents/<document_id>/original/source.<ext>`。
+- CLI 的 `artifact_path` 对应数据库的 `artifact.manifest_path`，指向 `documents/<document_id>/attempts/<attempt_count>/manifest.json`。
+- Manifest V1 描述来源、解析器、正文、可选结构文件与图片。`content.md` 统一为 UTF-8 和 LF，TXT 的 `content.format` 为 `plain_text`，MD 和 PDF 为 `markdown`。清单中的正文与附件路径相对清单目录，使用正斜杠。PDF 可以包含 `content_list.json`、`layout.json` 和 `images/`。
+
+**`COMPLETED` 仅表示 5A 导入产物已就绪，不表示已切片、向量化、建立索引或可检索。** 5B 只读取当前用户已完成记录指向的当前尝试。读取前用 `LocalStorage.validate_artifacts` 校验，再比对文档 ID、用户、尝试次数及来源指纹。校验失败应停止，禁止扫描历史目录兜底。MongoDB 在 P0 仅存业务数据，SQLite Checkpointer 计划在 P1 接入，MinIO 留到 P2。
 
 ## LLM 调用验证
 
@@ -279,6 +337,16 @@ uv run pytest -v
 
 默认测试集不调用真实 LLM API，但部分依赖验证测试需要本地配置的 MongoDB 和 Milvus 服务。耗时的模型加载测试默认不执行。
 
+### 阶段 5A 验收
+
+```powershell
+uv run pytest test/test_stage5a_integration.py -v
+uv run pytest -q -rs
+uv run mypy --platform win32 .
+```
+
+12 项离线集成测试保留真实 CLI、导入服务、仓储、解析器和本地文件系统，在 MongoDB 集合及 HTTP 传输边界替换外部服务。5A 联合专项共 155 项。两个数据库连通性测试都通过时，本阶段默认回归目标为 661 passed、2 deselected。真实 PDF 验收单独授权执行。
+
 ### 阶段 4 验收记录
 
 | 验收项目 | 结果 |
@@ -309,7 +377,7 @@ uv pip check
 | 2 | LLM 统一调用层 | 已完成 |
 | 3 | Tool Calling 与 Tool Registry | 已完成 |
 | 4 | LangGraph 单 Agent 循环 | 已完成 |
-| 5A | 文档导入 | 待开发 |
+| 5A | 文档导入 | 已完成 |
 | 5B | 知识库检索 | 待开发 |
 | 6 | API 与基础会话 | 待开发 |
 
@@ -318,7 +386,7 @@ uv pip check
 - P0 当前仅支持单次工具调用闭环，尚不支持多工具连续协作。
 - KnowledgeAgent 当前只提供异步执行入口。
 - 尚未实现 Checkpointer 与跨请求持久化记忆。
-- 文档导入、知识库检索及来源引用尚未实现，当前 `AgentResult.sources` 固定为 `[]`。
+- 阶段 5A 已完成文档导入能力，但知识库切片、向量化、索引、检索及 Agent 来源引用仍处于待开发阶段。当前 `AgentResult.sources` 固定为 `[]`。
 - 尚未提供正式 FastAPI 对话接口和持久化会话管理。
 - 项目处于开发阶段，暂未发布正式 Release。
 
@@ -328,5 +396,6 @@ uv pip check
 - `stage-2-complete`：LLM 统一调用层
 - `stage-3-complete`：Tool Calling 与 Tool Registry
 - `stage-4-complete`：LangGraph 单 Agent 循环
+- `stage-5a-complete`：文档导入与 Manifest V1
 
 阶段标签用于记录开发里程碑，不代表独立的软件发行版本。

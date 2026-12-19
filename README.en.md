@@ -5,7 +5,7 @@ English | [简体中文](README.md)
 A personal knowledge-base-centered AI agent project built with Python, LangChain, and LangGraph. It is being developed incrementally to support LLM conversations, tool calling, knowledge retrieval, and session management.
 
 > Current version: 0.1.0  
-> Development status: Stage 4 completed. The P0 minimum viable product is still under development.
+> Development status: Stage 5A completed. The P0 minimum viable product is still under development.
 
 ## Overview
 
@@ -33,6 +33,7 @@ The project follows an incremental development approach, starting with applicati
 - [x] Sequential and concurrent request state isolation within one Agent instance
 - [x] Live DeepSeek/Qwen Agent verification and AE1–AE7 tool calling evidence
 - [x] Stage integration tests from the HTTP protocol boundary to AgentResult
+- [x] Single-file ingestion, MongoDB state tracking, deduplication, retries and local Manifest V1 validation
 - [x] Automated testing and code quality checks
 
 ## Technology Stack
@@ -47,7 +48,7 @@ The project follows an incremental development approach, starting with applicati
 | Data validation | Pydantic |
 | HTTP clients | httpx, httpx2 |
 | API framework | FastAPI (business endpoints pending) |
-| Business database | MongoDB (connectivity verified, business layer pending) |
+| Business database | MongoDB (document metadata and ingestion state) |
 | Vector database | Milvus (connectivity verified, retrieval layer pending) |
 | Testing | pytest |
 | Code quality | Ruff, mypy |
@@ -60,9 +61,11 @@ knowledge-base-agent/
 │   ├── agent/          # Agent interfaces, state, nodes, routing, graph, and entry point
 │   ├── config/         # Application configuration
 │   ├── core/           # Exceptions, logging, and infrastructure
+│   ├── documents/      # Models, repository, parsers, local storage and ingestion service
+│   ├── integrations/   # MinerU client
 │   ├── llm/            # Model factory and unified LLM invocation
 │   └── tools/          # Tool registry, execution, and calling loop
-├── scripts/            # Standalone LLM, Tool Calling, and Agent verification scripts
+├── scripts/            # import_document.py and LLM, tool calling and Agent verification
 ├── test/               # Unit, graph-level, and stage integration tests
 ├── .env.example        # Environment configuration template
 ├── main.py             # Application bootstrap
@@ -117,13 +120,13 @@ uv sync --locked
 Windows PowerShell:
 
 ```powershell
-Copy-Item .env.example .env
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
 Linux / macOS:
 
 ```bash
-cp .env.example .env
+cp -n .env.example .env
 ```
 
 Configure the API keys, model names, and base URLs according to your model provider.
@@ -156,6 +159,61 @@ uv run python main.py
 ```
 
 The current entry point initializes application configuration and infrastructure. A production API server has not yet been implemented.
+
+## Document ingestion (Stage 5A)
+
+Run from the repository root. Each invocation accepts one local MD, TXT or PDF via `--file`. Configure a reachable MongoDB server first. Text ingestion needs no LLM, MinerU token or Milvus. Adapt this `.env` example without overwriting existing settings.
+
+```dotenv
+MONGODB_URI=mongodb://127.0.0.1:27017
+MONGODB_DATABASE=knowledge_base_agent
+MONGODB_TIMEOUT_MS=10000
+DEFAULT_USER_ID=default_user
+DATA_DIR=./data
+DOCUMENT_MAX_FILE_BYTES=52428800
+MINERU_API_TOKEN=
+```
+
+```powershell
+uv run python -m scripts.import_document --file '.\docs\notes.md'
+uv run python -m scripts.import_document --file '.\docs\notes.txt'
+```
+
+PDF parsing uploads the file to MinerU. Set `MINERU_API_TOKEN` and opt in only for files approved for external processing. Defaults are `https://mineru.net/api/v4`, model `vlm` and language `ch`. Polling runs every 3 seconds with a 600-second polling budget. Connect, read, write and pool timeouts are 10, 60, 60 and 10 seconds respectively. See `.env.example` for all settings and ZIP limits.
+
+```powershell
+uv run python -m scripts.import_document --file '.\docs\public.pdf' --allow-remote-pdf
+```
+
+### Results and retries
+
+Each business result is one JSON line on stdout with `outcome`, `document_id`, `file_name`, `status`, `attempt_count`, `parser`, `artifact_path`, `error_code` and `message`. Use `ConvertFrom-Json` in PowerShell for escaped Unicode. Diagnostics go to stderr. argparse handles help and argument errors.
+
+| Exit | Meaning and action |
+|---|---|
+| 0 | `IMPORTED` or `SKIPPED_DUPLICATE`. A verified duplicate retains its ID and attempt count. |
+| 1 | Input, configuration, parsing, storage or other failure. Check `error_code` and state. |
+| 2 | Invalid arguments. Check `--help`. |
+| 3 | Conflicting state, explicit retry required or manual recovery completed. |
+| 4 | `MONGO_STATE_UNKNOWN`. Inspect MongoDB and published artifacts before retrying. |
+| 130 | Interrupted. Check the original process and document state. |
+
+The single-machine user is fixed. The unique key is `user_id + file_type + file_sha256` over original bytes. Renaming a file of the same type preserves identity. New bytes under the same name create a new record. State progresses from `PENDING` to `PROCESSING` and then `COMPLETED` or `FAILED`. Run the first command only after confirming the previous process has stopped and the record is still `PROCESSING`. It marks the attempt `FAILED`. For a failed record, run the second command separately. These modes are mutually exclusive. A retry keeps the ID and increments the attempt count. PDF retries require fresh consent.
+
+```powershell
+uv run python -m scripts.import_document --file '.\docs\notes.txt' --recover-processing
+uv run python -m scripts.import_document --file '.\docs\notes.txt' --retry-failed
+```
+
+### Local files and Stage 5B handoff
+
+MongoDB stores business metadata in `documents`, including user, source fingerprint, relative paths, state, attempt, timestamps, errors, artifact summary and optional MinerU task IDs. Import initializes a unique fingerprint index and a status/time index. Files live under `DATA_DIR`, resolved from the project root when relative. Back up both stores and keep `.env` and `data/` out of Git.
+
+- The original is `documents/<document_id>/original/source.<ext>`.
+- CLI `artifact_path` matches `artifact.manifest_path` in MongoDB and points to `documents/<document_id>/attempts/<attempt_count>/manifest.json`.
+- Manifest V1 describes the source, parser, content, optional structure files and images. `content.md` uses UTF-8 and LF. The `content.format` is `plain_text` for TXT and `markdown` for MD and PDF. Content and asset paths use forward slashes relative to the manifest directory. PDFs may include `content_list.json`, `layout.json` and `images/`.
+
+**`COMPLETED` means only that Stage 5A artifacts are ready. Chunking, embedding, indexing and search remain pending.** Stage 5B should read only the current attempt referenced by a completed record for the current user. Validate with `LocalStorage.validate_artifacts` and cross-check document ID, user, attempt and source fingerprint. Stop on any inconsistency. Never fall back to scanning historical directories. MongoDB stores only business data in P0. SQLite checkpointing is planned for P1 and MinIO for P2.
 
 ## LLM Verification
 
@@ -279,6 +337,16 @@ uv run pytest -v
 
 The default test suite does not access live LLM APIs. Some dependency verification tests require configured local MongoDB and Milvus services. Slow model-loading tests are excluded by default.
 
+### Stage 5A Acceptance
+
+```powershell
+uv run pytest test/test_stage5a_integration.py -v
+uv run pytest -q -rs
+uv run mypy --platform win32 .
+```
+
+The 12 offline integration tests run the real CLI, ingestion service, repository, parsers and filesystem with substitutes at the MongoDB collection and HTTP transport boundaries. The combined Stage 5A suite contains 155 tests. With both database connectivity checks passing, the default regression target is 661 passed and 2 deselected. Live PDF verification requires separate consent.
+
 ### Stage 4 Acceptance Record
 
 | Acceptance item | Result |
@@ -309,7 +377,7 @@ uv pip check
 | 2 | Unified LLM invocation layer | Completed |
 | 3 | Tool Calling and Tool Registry | Completed |
 | 4 | LangGraph single-agent loop | Completed |
-| 5A | Document ingestion | Planned |
+| 5A | Document ingestion | Completed |
 | 5B | Knowledge-base retrieval | Planned |
 | 6 | API and basic session management | Planned |
 
@@ -318,7 +386,7 @@ uv pip check
 - P0 currently supports only a single-tool execution loop. Multi-tool collaboration is not implemented.
 - KnowledgeAgent currently provides only an asynchronous execution entry point.
 - Checkpointing and persistent cross-request memory are not yet implemented.
-- Document ingestion, knowledge retrieval, and source citations are not yet implemented. `AgentResult.sources` is currently always `[]`.
+- Stage 5A supports ingestion. Chunking, embedding, indexing, retrieval and Agent citations remain pending. `AgentResult.sources` is currently always `[]`.
 - Production FastAPI conversation endpoints and persistent session management are not yet available.
 - The project is under active development and has no formal release yet.
 
@@ -328,5 +396,6 @@ uv pip check
 - `stage-2-complete`: Unified LLM invocation layer
 - `stage-3-complete`: Tool Calling and Tool Registry
 - `stage-4-complete`: LangGraph single-agent loop
+- `stage-5a-complete`: Document ingestion and Manifest V1
 
 Stage tags are development milestones rather than separate software releases.
