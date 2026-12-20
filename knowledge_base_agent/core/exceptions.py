@@ -84,3 +84,10 @@ class MinerUError(AppError):
 
     def __init__(self, message: str, code: str = "MINERU_ERROR") -> None:
         super().__init__(message=message, code=code)
+
+
+class RetrievalError(AppError):
+    """检索环境、索引或查询失败。"""
+
+    def __init__(self, message: str, code: str = "RETRIEVAL_ERROR") -> None:
+        super().__init__(message=message, code=code)

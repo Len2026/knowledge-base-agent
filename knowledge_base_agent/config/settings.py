@@ -9,6 +9,7 @@ from dotenv import dotenv_values
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
 
 from knowledge_base_agent.core.exceptions import ConfigurationError
+from knowledge_base_agent.retrieval.config import RetrievalSettings
 
 
 class BaseConfig(BaseModel):
@@ -114,6 +115,7 @@ class Settings(BaseConfig):
     qwen: QwenSettings = Field(default_factory=QwenSettings)
     mongo: MongoSettings = Field(default_factory=MongoSettings)
     milvus: MilvusSettings = Field(default_factory=MilvusSettings)
+    retrieval: RetrievalSettings = Field(default_factory=RetrievalSettings)
     document: DocumentSettings = Field(default_factory=DocumentSettings)
     mineru: MinerUSettings = Field(default_factory=MinerUSettings)
 
@@ -182,6 +184,17 @@ def load_settings(env_file: Path | None = None) -> Settings:
                         "MILVUS_COLLECTION",
                         "knowledge_chunks",
                     ),
+                },
+                "retrieval": {
+                    "bge_m3": values.get("BGE_M3"),
+                    "bge_reranker": values.get("BGE_RERANKER"),
+                    "collection_prefix": values.get("RETRIEVAL_COLLECTION_PREFIX", "kba_5b_v1"),
+                    "device": values.get("RETRIEVAL_DEVICE", "auto"),
+                    "embed_batch": values.get("RETRIEVAL_EMBED_BATCH", "8"),
+                    "rerank_batch": values.get("RETRIEVAL_RERANK_BATCH", "4"),
+                    "recall_k": values.get("RETRIEVAL_RECALL_K", "20"),
+                    "top_k": values.get("RETRIEVAL_TOP_K", "5"),
+                    "min_score": values.get("RETRIEVAL_MIN_SCORE"),
                 },
                 "document": {
                     "max_file_bytes": values.get("DOCUMENT_MAX_FILE_BYTES", "52428800"),
