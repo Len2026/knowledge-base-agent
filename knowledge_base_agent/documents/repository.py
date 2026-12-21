@@ -1,5 +1,6 @@
 """MongoDB 文档业务仓储。入口持有客户端，仓储只操作 documents 集合。"""
 
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
 
@@ -33,6 +34,15 @@ _Row = dict[str, Any]
 _UUID: TypeAdapter[str] = TypeAdapter(UUID4String)
 _SHA: TypeAdapter[str] = TypeAdapter(SHA256)
 _DATES = ("created_at", "updated_at", "started_at", "completed_at", "failed_at")
+_PAGE_SIZE = 100
+
+
+class InvalidCompletedRecord(RepositoryError):
+    """只携带通过 UUID 校验的同用户文档 ID，不转发数据库原始内容。"""
+
+    def __init__(self, document_id: str | None) -> None:
+        super().__init__("已完成文档记录不合法", code="MONGO_READ_ERROR")
+        self.document_id = document_id
 
 
 def _config_error() -> ConfigurationError:
@@ -171,6 +181,53 @@ class MongoDocumentRepository:
         except ValidationError as exc:
             raise _state_error() from exc
         return self._find({"_id": key})
+
+    def iter_completed(self) -> Iterator[DocumentRecord]:
+        """固定用户、字符串主键升序。逐页关闭游标后再交给本地文件校验。"""
+        last: str | None = None
+        while True:
+            query: _Row = {"user_id": self._user_id, "status": DocumentStatus.COMPLETED.value}
+            if last is not None:
+                query["_id"] = {"$gt": last}
+            try:
+                with self._collection.find(
+                    query,
+                    sort=[("_id", ASCENDING)],
+                    limit=_PAGE_SIZE,
+                    collation={"locale": "simple"},
+                ) as cursor:
+                    page = list(cursor)
+                if last is None and len(page) == _PAGE_SIZE:
+                    # 字符串 $gt 可能跳过排序靠后的其他 BSON 类型，首个满页时检查一次。
+                    bad_id = self._collection.find_one(
+                        {**query, "_id": {"$not": {"$type": "string"}}},
+                        projection={"_id": 1},
+                        collation={"locale": "simple"},
+                    )
+                    if bad_id is not None:
+                        raise InvalidCompletedRecord(None)
+            except ConnectionFailure as exc:
+                raise _connection_error() from exc
+            except (PyMongoError, BSONError, OverflowError) as exc:
+                raise RepositoryError("MongoDB 文档查询失败", code="MONGO_READ_ERROR") from exc
+
+            for row in page:
+                if row.get("user_id") != self._user_id:
+                    raise InvalidCompletedRecord(None)
+                try:
+                    key = _UUID.validate_python(row.get("_id"))
+                except ValidationError:
+                    raise InvalidCompletedRecord(None) from None
+                try:
+                    record = _decode(row)
+                except RepositoryError:
+                    raise InvalidCompletedRecord(key) from None
+                if record.status != DocumentStatus.COMPLETED or (last is not None and key <= last):
+                    raise InvalidCompletedRecord(key)
+                last = key
+                yield record
+            if len(page) < _PAGE_SIZE:
+                return
 
     def find_by_fingerprint(
         self, user_id: str, file_type: DocumentType, file_sha256: str
