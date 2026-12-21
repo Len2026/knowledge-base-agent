@@ -40,3 +40,16 @@ class DocumentSource(Protocol):
     def verify_snapshot(self, snapshot: CorpusSnapshot) -> None:
         """重新枚举及校验全部文档，发现变化即阻止发布。"""
         ...
+
+
+class OffsetTokenizer(Protocol):
+    """无填充、无截断。偏移基于输入字符串，不包含额外的特殊 token。"""
+
+    @property
+    def fingerprint(self) -> str: ...
+
+    def offsets(self, text: str) -> list[tuple[int, int]]: ...
+
+    def count(self, text: str, *, special: bool = False, pair: str | None = None) -> int: ...
+
+    def pair_overhead(self) -> int: ...

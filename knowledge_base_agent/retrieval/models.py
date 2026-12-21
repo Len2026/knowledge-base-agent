@@ -11,6 +11,7 @@ from knowledge_base_agent.documents.models import (
     SHA256,
     ContentFormat,
     DocumentType,
+    NonNegativeInt,
     ParserType,
     PositiveInt,
     RelativePath,
@@ -80,3 +81,82 @@ class SourceDocument:
     page_count: int | None
     text: str = field(repr=False)
     validation_ms: float = field(compare=False, repr=False)
+
+
+class ChunkSettings(_FrozenModel):
+    """V1 上限固定。允许显式收紧参数，变化会影响配置指纹。"""
+
+    target: PositiveInt = Field(default=320, le=384)
+    minimum: PositiveInt = Field(default=80, le=384)
+    maximum: PositiveInt = Field(default=384, le=384)
+    overlap: NonNegativeInt = Field(default=48, le=48)
+    heading: NonNegativeInt = Field(default=32, le=32)
+    passage: PositiveInt = Field(default=416, le=416)
+    query: PositiveInt = Field(default=80, le=80)
+    model_input: PositiveInt = Field(default=512, le=512)
+
+    @model_validator(mode="after")
+    def _limits(self) -> Self:
+        if not self.minimum <= self.target <= self.maximum <= self.passage <= self.model_input:
+            raise ValueError("正文、片段及模型预算不一致")
+        if self.overlap >= self.target or self.query >= self.model_input:
+            raise ValueError("重叠或查询预算过大")
+        return self
+
+
+class TextSpan(_FrozenModel):
+    """规范正文的 Unicode 字符区间，左闭右开。"""
+
+    start_char: NonNegativeInt
+    end_char: PositiveInt
+
+    @model_validator(mode="after")
+    def _range(self) -> Self:
+        if self.start_char >= self.end_char:
+            raise ValueError("原文区间必须非空")
+        return self
+
+
+class HeadingSpan(TextSpan):
+    level: PositiveInt = Field(le=6)
+
+
+class ChunkMetadata(TextSpan):
+    """可写入后续本地构建清单的定位元数据，不包含正文、标题文字和模型输入。"""
+
+    chunk_id: SHA256
+    chunk_no: NonNegativeInt
+    document_id: UUID4String
+    attempt_count: PositiveInt
+    content_sha256: SHA256
+    chunk_sha256: SHA256
+    passage_sha256: SHA256
+    settings_fingerprint: SHA256
+    start_line: PositiveInt
+    end_line: PositiveInt
+    headings: tuple[HeadingSpan, ...]
+    body_tokens: NonNegativeInt
+    rerank_body_tokens: NonNegativeInt
+    passage_tokens: NonNegativeInt
+    rerank_tokens: NonNegativeInt
+    input_tokens: PositiveInt
+
+    @model_validator(mode="after")
+    def _location(self) -> Self:
+        if self.start_line > self.end_line:
+            raise ValueError("行号顺序错误")
+        level = end = 0
+        for title in self.headings:
+            if title.level <= level or title.start_char < end or title.start_char > self.start_char:
+                raise ValueError("标题路径无效")
+            level, end = title.level, title.end_char
+        return self
+
+
+@dataclass(frozen=True, slots=True)
+class Chunk:
+    """临时切片。text 是可引用的原文，passage 只供编码和重排。"""
+
+    metadata: ChunkMetadata
+    text: str = field(repr=False)
+    passage: str = field(repr=False)
