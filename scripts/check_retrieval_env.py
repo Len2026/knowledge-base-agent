@@ -1,4 +1,4 @@
-"""5B.1 环境检查。只有 --probe-milvus 允许写入独立临时集合。"""
+"""5B 环境检查和本地模型探针。只有 --probe-milvus 允许写入独立临时集合。"""
 
 import argparse
 import json
@@ -40,7 +40,9 @@ _PREFIX = "kba_probe_"
 
 class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
-        self.exit(2, "Choose exactly one of --check or --probe-milvus. See --help.\n")
+        self.exit(
+            2, "Choose exactly one of --check, --probe-models or --probe-milvus. See --help.\n"
+        )
 
 
 def _require(condition: bool, code: str) -> None:
@@ -373,6 +375,77 @@ def run(settings: Settings, *, probe: bool, root: Path = PROJECT_ROOT) -> Report
     return report
 
 
+def _probe_models(settings: Settings, root: Path = PROJECT_ROOT) -> Report:
+    """只测本地推理。计时含 CPU 回读，不计进程启动和配置解析。"""
+    from knowledge_base_agent.integrations.bge import BGEEmbedder, BGEReranker, BGERuntime
+
+    cfg = settings.retrieval
+    started = monotonic()
+    elapsed: dict[str, float] = {}
+    report: Report = {
+        "mode": "probe-models",
+        "ok": False,
+        "requested": cfg.device,
+        "embed_batch": cfg.embed_batch,
+        "rerank_batch": cfg.rerank_batch,
+        "flagembedding": _package("FlagEmbedding"),
+        "torch": _package("torch"),
+        "tokenizers": _package("tokenizers"),
+        "timing_ms": elapsed,
+    }
+    query = "夜间巡检从几点开始？"
+    passages = ["夜间巡检从晚上二十二点开始，每两小时一次。", "苹果和香蕉都属于水果。"]
+
+    def timed(name: str, call: Callable[[], Any]) -> Any:
+        report["step"] = name
+        before = monotonic()
+        try:
+            return call()
+        finally:
+            elapsed[name] = round((monotonic() - before) * 1000, 3)
+
+    try:
+        with BGERuntime(cfg, root=root) as runtime:
+            device = timed("device", lambda: runtime.device)
+            report.update(device=device, precision="fp32" if device == "cpu" else "fp16")
+            report["settings_fingerprint"] = timed("tokenizers", lambda: runtime.budget.fingerprint)
+            embedder = BGEEmbedder(runtime)
+            reranker = BGEReranker(runtime)
+            report["embedder"] = timed("embed_load", lambda: runtime.load(EMBEDDER))
+            vecs = timed("embed_documents", lambda: embedder.embed_documents(passages))
+            q = timed("embed_query", lambda: embedder.embed_query(query))
+            report["step"] = "verify_vectors"
+            rows = [*vecs, q]
+            norms = [math.hypot(*row) for row in rows]
+            _require(
+                len(rows) == 3
+                and all(len(row) == DIMENSION for row in rows)
+                and all(math.isclose(n, 1.0, abs_tol=1e-5) for n in norms),
+                "EMBED_OUTPUT_INVALID",
+            )
+            report.update(
+                shape=[len(vecs), DIMENSION],
+                query_dim=len(q),
+                norms=norms,
+                cosine=[sum(a * b for a, b in zip(q, row, strict=True)) for row in vecs],
+            )
+            report["reranker"] = timed("rerank_load", lambda: runtime.load(RERANKER))
+            scores = timed("rerank", lambda: reranker.score(query, passages))
+            report.update(step="verify_ranking", positive=scores[0], negative=scores[1])
+            _require(scores[0] > scores[1], "RERANK_ORDER_INVALID")
+            report["step"] = "close"
+        report.update(ok=True, step="done")
+    except RetrievalError as exc:
+        report["error_code"] = exc.code
+    except KeyboardInterrupt:
+        report["error_code"] = "INTERRUPTED"
+    except Exception:
+        report["error_code"] = "MODEL_PROBE_FAILED"
+    finally:
+        elapsed["total"] = round((monotonic() - started) * 1000, 3)
+    return report
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _Parser(description=__doc__, allow_abbrev=False)
     modes = parser.add_mutually_exclusive_group(required=True)
@@ -382,6 +455,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Create, test and drop one new, isolated temporary collection.",
     )
+    modes.add_argument(
+        "--probe-models",
+        action="store_true",
+        help="Run local BGE inference without database access.",
+    )
     args = parser.parse_args(argv)
     previous = logging.root.manager.disable
     report: Report
@@ -390,7 +468,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         logging.disable(logging.CRITICAL)
         with open(os.devnull, "w", encoding="utf-8") as sink:
             with redirect_stdout(sink), redirect_stderr(sink):
-                report = run(load_settings(), probe=args.probe_milvus)
+                settings = load_settings()
+                if args.probe_models:
+                    report = _probe_models(settings)
+                else:
+                    report = run(settings, probe=args.probe_milvus)
     except KeyboardInterrupt:
         report = {"ok": False, "error_code": "INTERRUPTED"}
     except (ConfigurationError, OSError, UnicodeError):

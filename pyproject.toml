@@ -17,6 +17,7 @@ dependencies = [
     "pymilvus==3.0.4",
     "pymongo==4.20.2",
     "python-dotenv==1.2.4",
+    "tokenizers==0.23.3",
 ]
 
 [dependency-groups]
