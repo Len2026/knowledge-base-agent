@@ -1,15 +1,21 @@
-"""只读端口。5A 导入服务及其写入协议不依赖检索。"""
+"""文档只读与检索索引端口。5A 导入服务及其写入协议不依赖检索。"""
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from knowledge_base_agent.documents.models import (
     DocumentArtifact,
     DocumentManifest,
     DocumentRecord,
 )
-from knowledge_base_agent.retrieval.models import CorpusSnapshot, SourceDocument, SourceEntry
+from knowledge_base_agent.retrieval.models import (
+    ChunkMetadata,
+    CorpusSnapshot,
+    PhysicalIndex,
+    SourceDocument,
+    SourceEntry,
+)
 
 
 class CompletedReader(Protocol):
@@ -53,3 +59,29 @@ class OffsetTokenizer(Protocol):
     def count(self, text: str, *, special: bool = False, pair: str | None = None) -> int: ...
 
     def pair_overhead(self) -> int: ...
+
+
+class IndexEncoder(Protocol):
+    def embed_documents(self, passages: Sequence[str]) -> Sequence[Sequence[float]]: ...
+
+
+class IndexStore(Protocol):
+    """只允许新建版本。写入需由同一实例持有新集合的创建凭证。"""
+
+    def create(self, target: PhysicalIndex) -> int: ...
+
+    def insert(self, target: PhysicalIndex, rows: list[dict[str, Any]]) -> None: ...
+
+    def abandon(self, target: PhysicalIndex) -> None: ...
+
+    def finish(self, target: PhysicalIndex) -> None: ...
+
+    def verify(
+        self,
+        target: PhysicalIndex,
+        collection_id: int,
+        expected: Iterable[ChunkMetadata],
+        count: int,
+        vectors_sha256: str | None,
+        sample: Sequence[float] | None = None,
+    ) -> str: ...

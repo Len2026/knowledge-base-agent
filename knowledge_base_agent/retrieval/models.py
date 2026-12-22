@@ -3,9 +3,9 @@
 import hashlib
 import json
 from dataclasses import dataclass, field
-from typing import Self
+from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from knowledge_base_agent.documents.models import (
     SHA256,
@@ -160,3 +160,106 @@ class Chunk:
     metadata: ChunkMetadata
     text: str = field(repr=False)
     passage: str = field(repr=False)
+
+
+BuildId = Annotated[str, StringConstraints(strict=True, pattern=r"^[0-9a-f]{32}$")]
+Prefix = Annotated[str, StringConstraints(strict=True, pattern=r"^[A-Za-z][A-Za-z0-9_]{0,47}$")]
+
+
+class IndexScope(_FrozenModel):
+    user_key: SHA256
+    prefix: Prefix
+    environment: SHA256
+
+
+class PhysicalIndex(_FrozenModel):
+    scope: IndexScope
+    build_id: BuildId
+    nonce: BuildId
+
+    @property
+    def collection(self) -> str:
+        return f"{self.scope.prefix}_{self.scope.user_key[:12]}_{self.build_id}"
+
+    @property
+    def marker(self) -> str:
+        return f"kba5b:{self.scope.environment}:{self.scope.user_key}:{self.build_id}:{self.nonce}"
+
+
+class IndexReference(_FrozenModel):
+    build_id: BuildId
+    manifest_sha256: SHA256
+
+
+class ActiveIndex(_FrozenModel):
+    schema_version: VersionOne = 1
+    scope: IndexScope
+    generation: BuildId
+    current: IndexReference
+    previous: IndexReference | None = None
+
+    @model_validator(mode="after")
+    def _distinct(self) -> Self:
+        if self.previous and self.previous.build_id == self.current.build_id:
+            raise ValueError("活动版本和前一版本重复")
+        return self
+
+
+class DocumentIndex(_FrozenModel):
+    entry: SourceEntry
+    chunks: tuple[ChunkMetadata, ...] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _check(self) -> Self:
+        last = -1
+        for i, m in enumerate(self.chunks):
+            if (
+                m.document_id != self.entry.document_id
+                or m.content_sha256 != self.entry.content_sha256
+                or m.attempt_count != self.entry.attempt_count
+                or m.chunk_no != i
+                or m.start_char <= last
+            ):
+                raise ValueError("索引片段与文档身份不符")
+            last = m.start_char
+        return self
+
+
+class IndexRecipe(_FrozenModel):
+    settings_fingerprint: SHA256
+    schema_fingerprint: SHA256
+    embedder: Literal["BAAI/bge-m3"] = "BAAI/bge-m3"
+    weight_sha256: SHA256
+    config_sha256: SHA256
+    tokenizer_fingerprint: SHA256
+    precision: Literal["fp32", "fp16"]
+    encoder: Literal["dense-cls-l2-f32-v1"] = "dense-cls-l2-f32-v1"
+    flagembedding: str
+    torch: str
+
+
+class IndexManifest(_FrozenModel):
+    schema_version: VersionOne = 1
+    state: Literal["READY"] = "READY"
+    target: PhysicalIndex
+    collection: str
+    collection_id: PositiveInt
+    base_generation: BuildId | None
+    recipe: IndexRecipe
+    snapshot: CorpusSnapshot
+    documents: PositiveInt
+    chunks: PositiveInt
+    doc_hashes: tuple[SHA256, ...]
+    vectors_sha256: SHA256
+
+    @model_validator(mode="after")
+    def _consistent(self) -> Self:
+        if (
+            self.collection != self.target.collection
+            or self.snapshot.user_key != self.target.scope.user_key
+            or self.documents != len(self.snapshot.entries)
+            or self.documents != len(self.doc_hashes)
+            or self.chunks < self.documents
+        ):
+            raise ValueError("构建清单不一致")
+        return self
