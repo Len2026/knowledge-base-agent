@@ -73,9 +73,16 @@ class StorageError(AppError):
 
 
 class RepositoryError(AppError):
-    """文档仓储或持久化状态异常。"""
+    """业务仓储或持久化状态异常。"""
 
     def __init__(self, message: str, code: str = "REPOSITORY_ERROR") -> None:
+        super().__init__(message=message, code=code)
+
+
+class ConversationError(AppError):
+    """会话、请求身份或轮次状态冲突。"""
+
+    def __init__(self, message: str, code: str = "CONVERSATION_ERROR") -> None:
         super().__init__(message=message, code=code)
 
 
