@@ -1,12 +1,16 @@
 """knowledgeAgent 统一执行入口。"""
 
 import logging
+from uuid import uuid4
 
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.runnables import RunnableConfig
+from langchain_core.tracers.context import _tracing_v2_is_enabled
 from langgraph.errors import GraphRecursionError
 
+from knowledge_base_agent.agent.citations import RetrievalPolicy, resolve_citations
 from knowledge_base_agent.agent.graph import build_agent_graph
+from knowledge_base_agent.agent.prompts import RETRIEVAL_SYSTEM_PROMPT
 from knowledge_base_agent.agent.protocol import (
     AgentContext,
     AgentResult,
@@ -20,7 +24,7 @@ from knowledge_base_agent.agent.state import (
 )
 from knowledge_base_agent.core.exceptions import AgentError
 from knowledge_base_agent.llm.client import LLMClient
-from knowledge_base_agent.tools.executor import ToolExecutor
+from knowledge_base_agent.tools.executor import ToolExecutor, evidence_run
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +130,8 @@ def _validate_final_state(
 
 def _build_agent_result(
     state: AgentState,
+    policy: RetrievalPolicy | None,
+    run_id: str,
 ) -> AgentResult:
     """校验最终模型回答， 并转化为对外业务结果。"""
 
@@ -139,11 +145,14 @@ def _build_agent_result(
         content = final_message.content
 
         if isinstance(content, str) and content.strip():
+            sources: list[dict[str, str]] = []
+            if policy is not None:
+                content, sources = resolve_citations(state, content, policy, run_id)
             return AgentResult(
                 session_id=state["session_id"],
                 request_id=state["request_id"],
                 answer=content,
-                sources=[],
+                sources=sources,
             )
     error_code = "AGENT_INVALID_FINAL_RESPONSE"
 
@@ -165,9 +174,12 @@ class KnowledgeAgent:
         self,
         client: LLMClient,
         executor: ToolExecutor,
+        *,
+        retrieval: RetrievalPolicy | None = None,
     ) -> None:
         """构建并持有可复用的 Agent 编译图。"""
 
+        self._retrieval = retrieval
         self._graph = build_agent_graph(
             client,
             executor,
@@ -179,7 +191,19 @@ class KnowledgeAgent:
     ) -> AgentResult:
         """异步执行一次 Agent 请求并返回业务结果。"""
 
-        initial_state = build_initial_state(context)
+        policy = self._retrieval
+        if policy is None:
+            initial_state = build_initial_state(context)
+        else:
+            # 模型上下文授权不包含将本地 artifact 上传给追踪服务。
+            if _tracing_v2_is_enabled():
+                raise AgentError("检索模式不允许外部跟踪", code="AGENT_TRACING_ENABLED")
+            prompt = RETRIEVAL_SYSTEM_PROMPT
+            if policy.require_search:
+                prompt += "\n本次请求必须先调用 knowledge_search，再给出最终回答。"
+            initial_state = build_initial_state(context, system_prompt=prompt)
+            if initial_state["user_id"] != policy.user_id:
+                raise AgentError("请求用户与知识库不符", code="AGENT_USER_MISMATCH")
 
         config: RunnableConfig = {
             "recursion_limit": GRAPH_RECURSION_LIMIT,
@@ -187,6 +211,8 @@ class KnowledgeAgent:
 
         logger.debug("KnowledgeAgent run started")
 
+        run_id = uuid4().hex if policy else ""
+        token = evidence_run.set(run_id or None)
         try:
             raw_result: object = await self._graph.ainvoke(
                 initial_state,
@@ -206,12 +232,15 @@ class KnowledgeAgent:
                 code=error_code,
             ) from exc
 
+        finally:
+            evidence_run.reset(token)
+
         final_state = _validate_final_state(
             raw_result,
             context,
         )
 
-        result = _build_agent_result(final_state)
+        result = _build_agent_result(final_state, policy, run_id)
 
         logger.debug("KnowledgeAgent run completed")
 

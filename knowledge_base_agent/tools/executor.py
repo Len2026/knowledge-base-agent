@@ -2,6 +2,7 @@
 
 import json
 import logging
+from contextvars import ContextVar
 from time import perf_counter
 
 from langchain_core.messages import ToolCall, ToolMessage
@@ -9,9 +10,14 @@ from langchain_core.tools import BaseTool, ToolException
 from pydantic import ValidationError
 
 from knowledge_base_agent.core.exceptions import ToolError
+from knowledge_base_agent.tools.evidence import SEARCH_TOOL, EvidenceArtifact, SearchEvidence
 from knowledge_base_agent.tools.registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
+
+
+# 仅保存当前异步任务的随机标识。证据只在本次图消息内流动。
+evidence_run: ContextVar[str | None] = ContextVar("evidence_run", default=None)
 
 
 class ToolExecutor:
@@ -78,6 +84,9 @@ class ToolExecutor:
 
         tool = self._registry.get(name)
 
+        # 拦截伪造的嵌套 ToolCall，避免框架先拆包再进行参数校验。
+        if name == SEARCH_TOOL and set(args) - {"query", "top_k"}:
+            raise ToolError("工具参数校验失败", code="INVALID_TOOL_ARGUMENTS")
         return tool, args, call_id
 
     @staticmethod
@@ -90,6 +99,16 @@ class ToolExecutor:
 
         if isinstance(result, ToolMessage):
             raise TypeError("工具不得直接返回 ToolMessage")
+
+        if name == SEARCH_TOOL or isinstance(result, (SearchEvidence, EvidenceArtifact)):
+            if name != SEARCH_TOOL or type(result) is not SearchEvidence or not result.valid():
+                raise ToolError("工具与证据类型不匹配", code="INVALID_TOOL_RESULT")
+            return ToolMessage(
+                name=name,
+                tool_call_id=call_id,
+                content=result.public_json(),
+                artifact=EvidenceArtifact(evidence_run.get(), call_id, result),
+            )
 
         if isinstance(result, (dict, list)):
             content = json.dumps(
