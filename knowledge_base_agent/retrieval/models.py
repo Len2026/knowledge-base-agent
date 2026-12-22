@@ -263,3 +263,48 @@ class IndexManifest(_FrozenModel):
         ):
             raise ValueError("构建清单不一致")
         return self
+
+
+@dataclass(frozen=True, slots=True)
+class SearchCandidate:
+    """只在进程内使用。摘录保留原文，标题前缀独立保存。"""
+
+    metadata: ChunkMetadata
+    file_name: str = field(repr=False)
+    excerpt: str = field(repr=False)
+    context: str = field(repr=False)
+    dense_score: float
+    rerank_score: float
+
+
+@dataclass(frozen=True, slots=True)
+class SearchResult:
+    """仅供已校准调用方。命中顺序决定后续引用编号。"""
+
+    build_id: str
+    user_key: str = field(repr=False)
+    hits: tuple[SearchCandidate, ...] = field(repr=False)
+
+    @property
+    def status(self) -> Literal["ok", "no_evidence"]:
+        return "ok" if self.hits else "no_evidence"
+
+
+@dataclass(frozen=True, slots=True)
+class SearchDiagnostic:
+    """不含正式 hits。候选仅供本地诊断和后续开发集回放。"""
+
+    build_id: str
+    fingerprint: str
+    recalled: int
+    ranked: tuple[SearchCandidate, ...] = field(repr=False)
+    dense_ids: tuple[str, ...]
+    reranked_ids: tuple[str, ...]
+    timings_ms: tuple[tuple[str, float], ...]
+
+
+class SearchCalibration(_FrozenModel):
+    """由受信任的校准报告加载层提供，禁止从用户参数构造。"""
+
+    fingerprint: SHA256
+    min_score: float = Field(strict=True, ge=0, le=1, allow_inf_nan=False)

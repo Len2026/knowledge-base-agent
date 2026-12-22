@@ -85,3 +85,19 @@ class IndexStore(Protocol):
         vectors_sha256: str | None,
         sample: Sequence[float] | None = None,
     ) -> str: ...
+
+
+class QueryEncoder(Protocol):
+    def embed_query(self, query: str) -> Sequence[float]: ...
+
+
+class PassageReranker(Protocol):
+    def score(self, query: str, passages: Sequence[str]) -> Sequence[float]: ...
+
+
+class SearchStore(Protocol):
+    def ensure_loaded(self, target: PhysicalIndex, collection_id: int) -> None: ...
+
+    def search(
+        self, target: PhysicalIndex, vector: Sequence[float], limit: int
+    ) -> list[dict[str, Any]]: ...
