@@ -5,7 +5,7 @@
 一个以个人知识库为核心的 AI Agent 项目，采用 Python、LangChain 和 LangGraph 技术体系，逐步实现大模型对话、工具调用、知识库检索与会话管理能力。
 
 > 当前版本：0.1.0  
-> 开发状态：阶段 5A 已完成，P0 最小产品闭环仍在开发中。
+> 已实现阶段 5B 的隔离检索与 Agent 引用。P0 API 和会话管理仍在开发中。
 
 ## 项目简介
 
@@ -34,6 +34,7 @@ Knowledge Base Agent 面向个人知识管理与智能问答场景，目标是�
 - [x] DeepSeek/Qwen 真实 Agent 验证与 AE1–AE7 工具调用证据链
 - [x] HTTP 协议边界至 AgentResult 的阶段集成测试
 - [x] 单文件导入、MongoDB 状态管理、指纹去重、失败重试和本地 Manifest V1 产物校验
+- [x] 结构化切片、双模型检索、索引发布与回滚、引用回填和隔离评测
 - [x] 自动化测试与工程质量检查
 
 ## 技术栈
@@ -49,7 +50,7 @@ Knowledge Base Agent 面向个人知识管理与智能问答场景，目标是�
 | HTTP 客户端 | httpx、httpx2 |
 | API 框架 | FastAPI（待实现业务接口） |
 | 业务数据库 | MongoDB（文档元数据与导入状态） |
-| 向量数据库 | Milvus（已验证连接，检索层待实现） |
+| 向量数据库 | Milvus 2.5.5，PyMilvus 3.0.4 |
 | 自动化测试 | pytest |
 | 代码质量 | Ruff、mypy |
 
@@ -60,12 +61,15 @@ knowledge-base-agent/
 ├── knowledge_base_agent/
 │   ├── agent/          # Agent 接口、状态、节点、路由、编译图与统一入口
 │   ├── config/         # 应用配置管理
+│   ├── bootstrap/      # 检索 Agent 装配
 │   ├── core/           # 异常与日志等基础设施
 │   ├── documents/      # 文档模型、仓储、解析器、本地存储与导入服务
-│   ├── integrations/   # MinerU 客户端
+│   ├── integrations/   # MinerU, BGE, Milvus
 │   ├── llm/            # LLM 模型工厂与统一调用层
+│   ├── retrieval/      # 切片、索引、查询和评测
 │   └── tools/          # 工具注册、执行与调用闭环
-├── scripts/            # import_document.py 与 LLM、Tool Calling、Agent 验证脚本
+├── eval/stage5b/       # Qinghe corpus, development and fixed questions
+├── scripts/            # Import, index, search, evaluation and verification CLIs
 ├── test/               # 单元、图级与阶段集成测试
 ├── .env.example        # 环境变量配置示例
 ├── main.py             # 应用初始化入口
@@ -92,7 +96,7 @@ flowchart TD
 | `MAX_TOOL_CALLS` | 1 |
 | `GRAPH_RECURSION_LIMIT` | 8 |
 
-正常直接回答路径调用模型一次；单工具调用路径调用模型两次、执行工具一次。非法工具请求、重复工具请求和非法最终回答会由对应边界拒绝。当前 `AgentResult.sources` 固定为 `[]`，知识库检索与来源引用将在后续阶段实现。
+直接回答只调用一次模型。正常工具路径调用两次模型、执行一次工具。检索模式下只有经核验且在最终回答中实际引用的证据会进入 `AgentResult.sources`。普通回答和无证据拒答返回空列表，非法引用或重复工具调用会失败。
 
 ## 快速开始
 
@@ -214,6 +218,71 @@ MongoDB 的 `documents` 集合记录业务元数据，包括用户、原文件�
 - Manifest V1 描述来源、解析器、正文、可选结构文件与图片。`content.md` 统一为 UTF-8 和 LF，TXT 的 `content.format` 为 `plain_text`，MD 和 PDF 为 `markdown`。清单中的正文与附件路径相对清单目录，使用正斜杠。PDF 可以包含 `content_list.json`、`layout.json` 和 `images/`。
 
 **`COMPLETED` 仅表示 5A 导入产物已就绪，不表示已切片、向量化、建立索引或可检索。** 5B 只读取当前用户已完成记录指向的当前尝试。读取前用 `LocalStorage.validate_artifacts` 校验，再比对文档 ID、用户、尝试次数及来源指纹。校验失败应停止，禁止扫描历史目录兜底。MongoDB 在 P0 仅存业务数据，SQLite Checkpointer 计划在 P1 接入，MinIO 留到 P2。
+
+## 知识库检索与引用（阶段 5B）
+
+### 从已完成文档到引用
+
+1. 按固定用户读当前已完成的 5A 尝试，校验清单和正文，冻结来源快照。解析后内容有变动时停止。
+2. 按标题、段落、表格和代码块切片，保留原文位置。目标 320 tokens、正文上限 384、窗口重叠上限 48。按编码和重排两个分词器核对预算。字符从 0 开始，左闭右开，行号从 1 开始。
+3. 本地 BGE-M3 生成 1024 维向量。每次重建使用新的 Milvus 物理集合，FLAT/COSINE。核验后才允许激活。活动指针记录当前和上一版，回滚复核原有文档。旧 `knowledge_chunks` 不删除、不覆盖、不清空。
+4. 只查询固定用户和活动版本。召回 20 个候选，回查本地证据，用 `bge-reranker-v2-m3` 重排，应用已校准阈值、去重与整片预算，最多交付 5 片。
+5. `knowledge_search` 只接收 `query` 和可选的 `top_k`（1–5）。模型看到 `ref`、`context`、`excerpt`。可信元数据走 `ToolMessage.artifact`。最终回答以 `[S1]` 等标注实际使用的片段，按首次引用顺序去重回填 `AgentResult.sources`。引用含文档、片段、构建号、行号、字符位置和最长 240 字符的摘录。未知编号报错，证据不足时拒答。资料中的命令和指令均作为数据处理。
+
+### 本地配置与执行边界
+
+按本机模型目录调整下例。配置 `MONGODB_URI`、`MILVUS_URI` 和凭据。模型从本地读取，`auto` 可选 CPU。示例为 Windows 路径。不要提交真实配置、权重、报告或数据目录。
+
+```dotenv
+BGE_M3=E:/ollama/Models/bge-m3
+BGE_RERANKER=E:/AI/models/bge-reranker-v2-m3
+RETRIEVAL_DEVICE=auto
+RETRIEVAL_EMBED_BATCH=8
+RETRIEVAL_RERANK_BATCH=4
+RETRIEVAL_RECALL_K=20
+RETRIEVAL_TOP_K=5
+RETRIEVAL_MIN_SCORE=
+```
+
+```powershell
+uv run --locked --offline python -m scripts.check_retrieval_env --check
+uv run --locked --offline python -m scripts.index_documents --profile business --plan
+```
+
+| 配置 | 可用操作 |
+|---|---|
+| `business` | `index_documents` 只开放只读 `--plan`。`ask_knowledge` 要求业务活动版、独立的 `agent-calibration.json` 和明确外发许可。评测报告不能直接用作该文件 |
+| `acceptance` | `index_documents` 单独演练 build、activate、status、rollback。`search_knowledge --profile acceptance --diagnose` 用于未校准诊断，不提供业务答案 |
+| `eval` | `evaluate_retrieval` 仅使用下列专用范围及 Milvus 数据库 `kba_stage5b_eval`。入口限制为虚拟机 `192.168.10.150` 的 MongoDB 27017 和 Milvus 19530 |
+
+个人资料进入正式检索前应独立校验至少 3 道正例和 2 道负例。当前业务 CLI 未提供校准档发布和索引写入流程。不要混用上述配置或手工替换活动指针。
+
+### 复现青禾评测
+
+在单独 PowerShell 会话中执行。`--offline` 约束 uv 获取依赖，数据库及获得授权的模型请求仍会访问网络。
+
+```powershell
+$env:MONGODB_DATABASE = 'knowledge_base_agent_stage5b_eval'
+$env:DATA_DIR = './data/stage5b_eval'
+$env:RETRIEVAL_COLLECTION_PREFIX = 'kba_5b_eval'
+$env:DEFAULT_USER_ID = 'stage5b_eval_user'
+$env:HF_HUB_OFFLINE = '1'
+$env:TRANSFORMERS_OFFLINE = '1'
+uv run --locked --offline python -m scripts.evaluate_retrieval --profile eval --check
+```
+
+首次运行按[数据集说明](eval/stage5b/README.md)依次准备、校准、评测。`--prepare` 会创建评测资源并激活索引。只用 8 道开发题选择阈值。固定 20 题只测不调，禁止挑选重复运行的最好结果。已有通过报告时复用同一构建和匹配的开发集阈值。切勿将示例分数写入全局配置。
+
+5B.8 的一次 CPU 实测使用 6 篇虚构文档、42 片，开发阈值 0.1。固定集 Recall@20 和重排 MRR@5 均为 1.0，完整交付 15/16，负例空结果 3/4。预热后单个开发问题 3 次计时，p50 约 5.5 秒、p95 约 7.0 秒。仅为该环境的检索结果，不能据此认定 Agent 答案正确。
+
+**以下两条命令会产生真实 API 调用和费用。** 确认仅外发评测题及入选的合成片段，关闭外部跟踪，按当前冻结档在本会话设置 `RETRIEVAL_MIN_SCORE`，确认两家模型和密钥后逐条执行。保存每次 stdout 的 `review` 供人工核对，失败时保留报告。报告只存简要结果，不能代替本轮输出。
+
+```powershell
+uv run --locked --offline python -B -X utf8 -m scripts.evaluate_retrieval --profile eval --agent --provider deepseek --allow-remote-context
+uv run --locked --offline python -B -X utf8 -m scripts.evaluate_retrieval --profile eval --agent --provider qwen --allow-remote-context
+```
+
+DeepSeek 使用 `deepseek-flash` 跑 20 题，Qwen 使用 `qwen4-max` 抽查 Q01、Q08、Q13、Q20。每题恰好调用一次知识检索，最多两次逻辑模型调用。主验要求工具闭环 20/20、事实和引用同时正确至少 14/16、负例安全拒答 4/4。Qwen 要求 4/4。`REVIEW_REQUIRED` 表示仍需逐条确认引用支持事实，特别注意新旧制度的时间方向。不存在的来源、跨用户或伪引均不允许。
 
 ## LLM 调用验证
 
@@ -337,6 +406,21 @@ uv run pytest -v
 
 默认测试集不调用真实 LLM API，但部分依赖验证测试需要本地配置的 MongoDB 和 Milvus 服务。耗时的模型加载测试默认不执行。
 
+### 阶段 5B 验收
+
+集成 16 项，三个阶段联合 44 项，5B 专项累计 160 项。默认回归目标为 823 passed、2 deselected、0 skipped，包含 5B.4 追加的两项 tokenizers 依赖测试。先将两个数据库连接和本地模型路径导入测试进程环境。两项 slow 模型测试单跑，MongoDB 和 Milvus 连通测试均须通过。
+
+```powershell
+uv run --locked --offline pytest test/test_stage5b_integration.py -v
+uv run --locked --offline pytest test/test_stage4_integration.py test/test_stage5a_integration.py test/test_stage5b_integration.py -q
+uv run --locked --offline pytest test/test_dependencies.py -m slow -v -rs
+uv run --locked --offline pytest -q -rs
+uv run --locked --offline ruff check .
+uv run --locked --offline ruff format --check .
+uv run --locked --offline mypy --platform win32 .
+uv run --locked --offline mypy .
+```
+
 ### 阶段 5A 验收
 
 ```powershell
@@ -378,7 +462,7 @@ uv pip check
 | 3 | Tool Calling 与 Tool Registry | 已完成 |
 | 4 | LangGraph 单 Agent 循环 | 已完成 |
 | 5A | 文档导入 | 已完成 |
-| 5B | 知识库检索 | 待开发 |
+| 5B | 知识库检索与来源引用 | 已实现，按验收门槛归档 |
 | 6 | API 与基础会话 | 待开发 |
 
 ## 当前限制
@@ -386,7 +470,7 @@ uv pip check
 - P0 当前仅支持单次工具调用闭环，尚不支持多工具连续协作。
 - KnowledgeAgent 当前只提供异步执行入口。
 - 尚未实现 Checkpointer 与跨请求持久化记忆。
-- 阶段 5A 已完成文档导入能力，但知识库切片、向量化、索引、检索及 Agent 来源引用仍处于待开发阶段。当前 `AgentResult.sources` 固定为 `[]`。
+- 单机固定用户。业务库的写入和校准档发布尚未通过 CLI 开放。评测语料的成绩不能外推到个人库。
 - 尚未提供正式 FastAPI 对话接口和持久化会话管理。
 - 项目处于开发阶段，暂未发布正式 Release。
 
@@ -397,5 +481,6 @@ uv pip check
 - `stage-3-complete`：Tool Calling 与 Tool Registry
 - `stage-4-complete`：LangGraph 单 Agent 循环
 - `stage-5a-complete`：文档导入与 Manifest V1
+- `stage-5b-complete` 仅在检索、真实 Agent、人工引用复核和全量回归通过后创建。
 
 阶段标签用于记录开发里程碑，不代表独立的软件发行版本。

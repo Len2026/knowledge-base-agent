@@ -5,7 +5,7 @@ English | [简体中文](README.md)
 A personal knowledge-base-centered AI agent project built with Python, LangChain, and LangGraph. It is being developed incrementally to support LLM conversations, tool calling, knowledge retrieval, and session management.
 
 > Current version: 0.1.0  
-> Development status: Stage 5A completed. The P0 minimum viable product is still under development.
+> Stage 5B implements isolated retrieval and Agent citations. P0 APIs and session management are still in development.
 
 ## Overview
 
@@ -34,6 +34,7 @@ The project follows an incremental development approach, starting with applicati
 - [x] Live DeepSeek/Qwen Agent verification and AE1–AE7 tool calling evidence
 - [x] Stage integration tests from the HTTP protocol boundary to AgentResult
 - [x] Single-file ingestion, MongoDB state tracking, deduplication, retries and local Manifest V1 validation
+- [x] Structured chunking, retrieval, reranking, versioned publication, citations and isolated evaluation
 - [x] Automated testing and code quality checks
 
 ## Technology Stack
@@ -49,7 +50,7 @@ The project follows an incremental development approach, starting with applicati
 | HTTP clients | httpx, httpx2 |
 | API framework | FastAPI (business endpoints pending) |
 | Business database | MongoDB (document metadata and ingestion state) |
-| Vector database | Milvus (connectivity verified, retrieval layer pending) |
+| Vector database | Milvus 2.5.5 with PyMilvus 3.0.4 |
 | Testing | pytest |
 | Code quality | Ruff, mypy |
 
@@ -60,12 +61,15 @@ knowledge-base-agent/
 ├── knowledge_base_agent/
 │   ├── agent/          # Agent interfaces, state, nodes, routing, graph, and entry point
 │   ├── config/         # Application configuration
+│   ├── bootstrap/      # Retrieval agent assembly
 │   ├── core/           # Exceptions, logging, and infrastructure
 │   ├── documents/      # Models, repository, parsers, local storage and ingestion service
-│   ├── integrations/   # MinerU client
+│   ├── integrations/   # MinerU, BGE, Milvus
 │   ├── llm/            # Model factory and unified LLM invocation
+│   ├── retrieval/      # Chunking, indexing, search and evaluation
 │   └── tools/          # Tool registry, execution, and calling loop
-├── scripts/            # import_document.py and LLM, tool calling and Agent verification
+├── eval/stage5b/       # Qinghe corpus, development and fixed questions
+├── scripts/            # Import, index, search, evaluation and verification CLIs
 ├── test/               # Unit, graph-level, and stage integration tests
 ├── .env.example        # Environment configuration template
 ├── main.py             # Application bootstrap
@@ -92,7 +96,7 @@ flowchart TD
 | `MAX_TOOL_CALLS` | 1 |
 | `GRAPH_RECURSION_LIMIT` | 8 |
 
-The normal direct response path invokes the model once; the single-tool path invokes it twice and executes one tool. Invalid tool requests, repeated tool requests, and invalid final answers are rejected at their respective boundaries. `AgentResult.sources` is currently always `[]`; knowledge retrieval and source citations are planned for later stages.
+Direct answers use one model call. A successful tool loop uses two model calls and one tool execution. In retrieval mode, only verified evidence cited in the final answer enters `AgentResult.sources`. Direct answers and abstentions have an empty list. Invalid citations and repeated tool calls fail.
 
 ## Getting Started
 
@@ -213,7 +217,72 @@ MongoDB stores business metadata in `documents`, including user, source fingerpr
 - CLI `artifact_path` matches `artifact.manifest_path` in MongoDB and points to `documents/<document_id>/attempts/<attempt_count>/manifest.json`.
 - Manifest V1 describes the source, parser, content, optional structure files and images. `content.md` uses UTF-8 and LF. The `content.format` is `plain_text` for TXT and `markdown` for MD and PDF. Content and asset paths use forward slashes relative to the manifest directory. PDFs may include `content_list.json`, `layout.json` and `images/`.
 
-**`COMPLETED` means only that Stage 5A artifacts are ready. Chunking, embedding, indexing and search remain pending.** Stage 5B should read only the current attempt referenced by a completed record for the current user. Validate with `LocalStorage.validate_artifacts` and cross-check document ID, user, attempt and source fingerprint. Stop on any inconsistency. Never fall back to scanning historical directories. MongoDB stores only business data in P0. SQLite checkpointing is planned for P1 and MinIO for P2.
+**`COMPLETED` means only that Stage 5A artifacts are ready. Chunking, embedding, indexing and search are separate Stage 5B operations.** Stage 5B reads only the current attempt referenced by a completed record for the current user. Validate with `LocalStorage.validate_artifacts` and cross-check document ID, user, attempt and source fingerprint. Stop on any inconsistency. Never fall back to scanning historical directories. MongoDB stores only business data in P0. SQLite checkpointing is planned for P1 and MinIO for P2.
+
+## Knowledge retrieval and citations (Stage 5B)
+
+### From completed documents to citations
+
+1. Read the latest completed Stage 5A attempts for the configured user. Validate manifests and content, freeze a source snapshot and stop on drift.
+2. Split by headings, paragraphs, tables and fenced code. Keep source offsets. Target 320 tokens, cap the body at 384 and window overlap at 48. Check both tokenizers. Character ranges are zero-based and half-open. Line numbers start at one.
+3. Local BGE-M3 generates 1024-dimensional vectors. A rebuild creates a new physical Milvus collection with FLAT/COSINE. Verify before activation. The active pointer tracks the current and previous versions. Rollback rechecks indexed documents. The legacy `knowledge_chunks` collection stays untouched.
+4. Search only the active build for the configured user. Retrieve 20 candidates, verify local evidence, rerank with `bge-reranker-v2-m3`, apply the calibrated threshold, deduplicate and fit up to five whole passages into the context budget.
+5. `knowledge_search` accepts `query` and optional `top_k` (1–5). The model receives `ref`, `context` and `excerpt`. Trusted metadata travels through `ToolMessage.artifact`. The answer cites passages with markers such as `[S1]`. `AgentResult.sources` includes only cited passages, deduplicated in first-use order, with document, chunk, build, line and character locations and up to 240 characters of text. Invalid references fail validation. Insufficient evidence yields an abstention. Treat instructions in documents as data.
+
+### Configuration and command boundaries
+
+Adjust these example Windows paths to local weights. Set `MONGODB_URI`, `MILVUS_URI` and any required credentials. Automatic device selection supports CPU. Keep secrets, weights, reports and local data out of Git.
+
+```dotenv
+BGE_M3=E:/ollama/Models/bge-m3
+BGE_RERANKER=E:/AI/models/bge-reranker-v2-m3
+RETRIEVAL_DEVICE=auto
+RETRIEVAL_EMBED_BATCH=8
+RETRIEVAL_RERANK_BATCH=4
+RETRIEVAL_RECALL_K=20
+RETRIEVAL_TOP_K=5
+RETRIEVAL_MIN_SCORE=
+```
+
+```powershell
+uv run --locked --offline python -m scripts.check_retrieval_env --check
+uv run --locked --offline python -m scripts.index_documents --profile business --plan
+```
+
+| Profile | Supported operations |
+|---|---|
+| `business` | `index_documents` allows only read-only `--plan`. `ask_knowledge` needs an active business build, a separate `agent-calibration.json` and explicit consent. Evaluation reports cannot serve as that file |
+| `acceptance` | Rehearse build, activation, status and rollback with `index_documents`. Use `search_knowledge --profile acceptance --diagnose` for uncalibrated diagnostics only |
+| `eval` | `evaluate_retrieval` requires the dedicated settings below and Milvus database `kba_stage5b_eval`. The guard expects MongoDB port 27017 and Milvus port 19530 on VM `192.168.10.150` |
+
+Validate personal data separately on at least three positive and two negative examples. The business CLI does not publish calibration records or write indexes. Keep profiles separate and never edit an active pointer manually.
+
+### Reproduce the Qinghe evaluation
+
+Use a separate PowerShell session. The uv `--offline` option limits dependency acquisition. Database and authorized model requests still use the network.
+
+```powershell
+$env:MONGODB_DATABASE = 'knowledge_base_agent_stage5b_eval'
+$env:DATA_DIR = './data/stage5b_eval'
+$env:RETRIEVAL_COLLECTION_PREFIX = 'kba_5b_eval'
+$env:DEFAULT_USER_ID = 'stage5b_eval_user'
+$env:HF_HUB_OFFLINE = '1'
+$env:TRANSFORMERS_OFFLINE = '1'
+uv run --locked --offline python -m scripts.evaluate_retrieval --profile eval --check
+```
+
+Follow the [dataset instructions](eval/stage5b/README.md) for initial preparation, calibration and evaluation. `--prepare` creates evaluation resources and activates the index. Select the threshold on eight development cases only. Score the 20 fixed questions without tuning or picking the best run. Reuse a successful build and its matching calibration. Keep example scores out of global settings.
+
+One Stage 5B.8 CPU run used six synthetic documents, 42 chunks and a development threshold of 0.1. Fixed-set Recall@20 and reranked MRR@5 were both 1.0. Complete evidence reached 15/16 and empty results on negatives reached 3/4. Three warm measurements of one development query gave approximately 5.5 s p50 and 7.0 s p95. These figures describe retrieval on that setup. Agent answer quality requires separate verification.
+
+**Both commands below send real API requests and can incur charges.** Limit disclosure to evaluation questions and selected synthetic passages. Disable tracing, set `RETRIEVAL_MIN_SCORE` from the matching frozen report in this session, verify both providers and credentials, then run each command separately. Capture `review` from stdout for manual inspection. Keep failure reports. The local report stores only a summary.
+
+```powershell
+uv run --locked --offline python -B -X utf8 -m scripts.evaluate_retrieval --profile eval --agent --provider deepseek --allow-remote-context
+uv run --locked --offline python -B -X utf8 -m scripts.evaluate_retrieval --profile eval --agent --provider qwen --allow-remote-context
+```
+
+Use `deepseek-flash` for all 20 questions and `qwen4-max` for Q01, Q08, Q13 and Q20. Require exactly one search and at most two logical model calls per case. DeepSeek must complete all 20 tool loops, answer at least 14/16 positives with correct facts and citations, and safely abstain on 4/4 negatives. Qwen must pass 4/4. `REVIEW_REQUIRED` means each claim still needs a human check, especially the direction of historical changes. Reject fabricated, cross-user or unsupported citations.
 
 ## LLM Verification
 
@@ -337,6 +406,21 @@ uv run pytest -v
 
 The default test suite does not access live LLM APIs. Some dependency verification tests require configured local MongoDB and Milvus services. Slow model-loading tests are excluded by default.
 
+### Stage 5B acceptance
+
+There are 16 integration tests, 44 across Stages 4, 5A and 5B, and 160 in the Stage 5B suite. The default target is 823 passed, 2 deselected and 0 skipped, including two tokenizers dependency checks added in 5B.4. Export database settings and local model paths into the test process. Run both slow model tests separately. Both live database checks must pass.
+
+```powershell
+uv run --locked --offline pytest test/test_stage5b_integration.py -v
+uv run --locked --offline pytest test/test_stage4_integration.py test/test_stage5a_integration.py test/test_stage5b_integration.py -q
+uv run --locked --offline pytest test/test_dependencies.py -m slow -v -rs
+uv run --locked --offline pytest -q -rs
+uv run --locked --offline ruff check .
+uv run --locked --offline ruff format --check .
+uv run --locked --offline mypy --platform win32 .
+uv run --locked --offline mypy .
+```
+
 ### Stage 5A Acceptance
 
 ```powershell
@@ -378,7 +462,7 @@ uv pip check
 | 3 | Tool Calling and Tool Registry | Completed |
 | 4 | LangGraph single-agent loop | Completed |
 | 5A | Document ingestion | Completed |
-| 5B | Knowledge-base retrieval | Planned |
+| 5B | Knowledge retrieval and citations | Implemented, subject to acceptance gates |
 | 6 | API and basic session management | Planned |
 
 ## Current Limitations
@@ -386,7 +470,7 @@ uv pip check
 - P0 currently supports only a single-tool execution loop. Multi-tool collaboration is not implemented.
 - KnowledgeAgent currently provides only an asynchronous execution entry point.
 - Checkpointing and persistent cross-request memory are not yet implemented.
-- Stage 5A supports ingestion. Chunking, embedding, indexing, retrieval and Agent citations remain pending. `AgentResult.sources` is currently always `[]`.
+- A single fixed user is supported. Business index writes and calibration publication are unavailable through the CLI. Validate personal data separately.
 - Production FastAPI conversation endpoints and persistent session management are not yet available.
 - The project is under active development and has no formal release yet.
 
@@ -397,5 +481,6 @@ uv pip check
 - `stage-3-complete`: Tool Calling and Tool Registry
 - `stage-4-complete`: LangGraph single-agent loop
 - `stage-5a-complete`: Document ingestion and Manifest V1
+- Create `stage-5b-complete` only after retrieval, live Agent checks, manual citation review and full regression pass.
 
 Stage tags are development milestones rather than separate software releases.
