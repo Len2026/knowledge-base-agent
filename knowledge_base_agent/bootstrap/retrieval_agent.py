@@ -2,8 +2,12 @@
 
 import asyncio
 from collections.abc import AsyncIterator, Iterator
-from contextlib import ExitStack, asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 from copy import copy
+from typing import Any
+
+from langchain_core.tracers.context import _tracing_v2_is_enabled
+from pymongo import MongoClient
 
 from knowledge_base_agent.agent.citations import RetrievalPolicy
 from knowledge_base_agent.agent.knowledge_agent import KnowledgeAgent
@@ -36,7 +40,12 @@ def require_consent(allowed: bool) -> None:
 
 @contextmanager
 def open_search_service(
-    cfg: Settings, catalog: IndexCatalog, *, database: str, calibration: SearchCalibration
+    cfg: Settings,
+    catalog: IndexCatalog,
+    *,
+    database: str,
+    calibration: SearchCalibration,
+    mongo_client: MongoClient[dict[str, Any]] | None = None,
 ) -> Iterator[SearchService]:
     """复用 5B.6 的模型指纹与回查链路。仅在同步入口启动、释放重资源。"""
     if cfg.retrieval.min_score is None or cfg.retrieval.min_score != calibration.min_score:
@@ -58,7 +67,10 @@ def open_search_service(
         ):
             raise RetrievalError("编码器已变化", code="INDEX_RECIPE_CHANGED")
         rerank = digest([runtime.load(RERANKER), runtime.device, "sigmoid-v1"])
-        mongo = stack.enter_context(create_mongo_client(cfg.mongo))
+        # 外借客户端的生命周期由调用方管理，原 CLI 仍然独立创建和释放。
+        mongo = mongo_client
+        if mongo is None:
+            mongo = stack.enter_context(create_mongo_client(cfg.mongo))
         repo = MongoDocumentRepository(mongo, cfg.mongo.database, user_id=user)
         source = LocalDocumentSource(repo, catalog.storage, user_id=user)
         milvus = connect(cfg.milvus, database=database)
@@ -92,6 +104,11 @@ def _preflight(settings: Settings, service: SearchService) -> str:
     return manifest.target.build_id
 
 
+def check_tracing() -> None:
+    if _tracing_v2_is_enabled():
+        raise AgentError("检索模式不允许外部跟踪", code="AGENT_TRACING_ENABLED")
+
+
 @asynccontextmanager
 async def retrieval_agent(
     settings: Settings,
@@ -102,19 +119,25 @@ async def retrieval_agent(
 ) -> AsyncIterator[KnowledgeAgent]:
     """一次装配绑定一个构建。切换活动指针后需重新装配。"""
     require_consent(allow_remote_context)
+    check_tracing()
     pinned = copy(service)
     build = await asyncio.to_thread(_preflight, settings, pinned)
     pinned.expected_build = build
     user = settings.app.default_user_id
-    worker = SearchRuntime(pinned)
-    try:
+    async with AsyncExitStack() as stack:
+        # 这里的 SDK 异步连接属于当前模型。锁定版本的默认同步池由库按配置缓存，
+        # 只有独立创建的同步代理连接才由本次装配释放。
+        raw = await asyncio.to_thread(create_chat_model, settings)
+        if raw.http_client is not None:
+            stack.push_async_callback(asyncio.to_thread, raw.root_client.close)
+        stack.push_async_callback(raw.root_async_client.close)
+        worker = SearchRuntime(pinned)
+        stack.push_async_callback(worker.aclose)
         registry = ToolRegistry()
         registry.register(create_knowledge_search(worker, user_id=user, build_id=build))
-        model = create_chat_model(settings).bind_tools(registry.list_tools(), tool_choice="auto")
+        model = raw.bind_tools(registry.list_tools(), tool_choice="auto")
         yield KnowledgeAgent(
             LLMClient(model),
             ToolExecutor(registry),
             retrieval=RetrievalPolicy(user, build, require_search),
         )
-    finally:
-        await worker.aclose()

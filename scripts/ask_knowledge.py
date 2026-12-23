@@ -11,12 +11,12 @@ from contextlib import redirect_stderr, redirect_stdout
 from typing import TYPE_CHECKING, Any, NoReturn
 from uuid import uuid4
 
+from knowledge_base_agent.bootstrap.knowledge_profile import business_storage, index_scope
+from knowledge_base_agent.bootstrap.knowledge_profile import read_calibration as _calibration
 from knowledge_base_agent.core.exceptions import AgentError, AppError, RetrievalError
 
 if TYPE_CHECKING:
     from knowledge_base_agent.config.settings import Settings
-    from knowledge_base_agent.retrieval.index_catalog import IndexCatalog
-    from knowledge_base_agent.retrieval.models import SearchCalibration
     from knowledge_base_agent.retrieval.search_service import SearchService
 
 
@@ -39,26 +39,6 @@ def _args(argv: Sequence[str] | None) -> argparse.Namespace:
     if not args.query.strip() or "\x00" in args.query:
         parser.error("query")
     return args
-
-
-def _calibration(catalog: "IndexCatalog") -> "SearchCalibration":
-    """只读取 5B.8 通过复核后在当前用户目录发布的最小校准记录。"""
-    from knowledge_base_agent.retrieval.models import SearchCalibration
-
-    path = catalog.storage.resolve_path(f"{catalog.base}/reports/agent-calibration.json")
-    try:
-        with path.open("rb") as stream:
-            raw = stream.read(4097)
-        if len(raw) > 4096:
-            raise ValueError
-        item = SearchCalibration.model_validate_json(raw)
-        if raw != item.model_dump_json().encode("utf-8"):
-            raise ValueError
-        return item
-    except FileNotFoundError:
-        raise RetrievalError("尚未校准", code="UNCALIBRATED") from None
-    except (OSError, ValueError):
-        raise RetrievalError("校准记录异常", code="CALIBRATION_MISMATCH") from None
 
 
 async def _ask(
@@ -87,7 +67,7 @@ async def _ask(
 def _run(args: argparse.Namespace) -> dict[str, Any]:
     if not args.allow_remote_context:
         raise AgentError("未允许外发", code="REMOTE_CONTEXT_DENIED")
-    from knowledge_base_agent.config.settings import PROJECT_ROOT, load_settings
+    from knowledge_base_agent.config.settings import load_settings
 
     cfg = load_settings()
     if cfg.retrieval.min_score is None:
@@ -96,25 +76,9 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
         cfg = cfg.model_copy(update={"llm": cfg.llm.model_copy(update={"provider": args.provider})})
 
     from knowledge_base_agent.bootstrap.retrieval_agent import open_search_service
-    from knowledge_base_agent.documents.storage import LocalStorage
     from knowledge_base_agent.retrieval.index_catalog import IndexCatalog
-    from scripts.index_documents import (
-        ACCEPT_DB,
-        ACCEPT_DIR,
-        ACCEPT_PREFIX,
-        ACCEPT_USER,
-        index_scope,
-    )
 
-    storage = LocalStorage(cfg.app.data_dir, cfg.document.max_file_bytes, project_root=PROJECT_ROOT)
-    if (
-        cfg.mongo.database in {ACCEPT_DB, "knowledge_base_agent_stage5b_eval"}
-        or cfg.retrieval.collection_prefix in {ACCEPT_PREFIX, "kba_5b_eval"}
-        or cfg.app.default_user_id in {ACCEPT_USER, "stage5b_eval_user"}
-        or storage.root
-        in {(PROJECT_ROOT / folder).resolve() for folder in (ACCEPT_DIR, "data/stage5b_eval")}
-    ):
-        raise RetrievalError("业务问答与测试配置混用", code="INDEX_PROFILE_MISMATCH")
+    storage = business_storage(cfg)
     catalog = IndexCatalog(storage, index_scope(cfg, storage))
     report = _calibration(catalog)
     with open_search_service(cfg, catalog, database="default", calibration=report) as service:

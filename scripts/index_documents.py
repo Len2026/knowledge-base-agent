@@ -1,7 +1,6 @@
 """5B.5 业务配置只开放 --plan。隔离验收必须显式指定 --profile acceptance。"""
 
 import argparse
-import hashlib
 import json
 import logging
 import os
@@ -13,6 +12,15 @@ from pathlib import Path
 from time import monotonic
 from typing import Any, NoReturn
 
+from knowledge_base_agent.bootstrap.knowledge_profile import (
+    ACCEPT_DB,
+    ACCEPT_DIR,
+    ACCEPT_MILVUS_DB,
+    ACCEPT_PREFIX,
+    ACCEPT_USER,
+    business_storage,
+    index_scope,
+)
 from knowledge_base_agent.config.settings import PROJECT_ROOT, Settings, load_settings
 from knowledge_base_agent.core.exceptions import AppError, RetrievalError
 from knowledge_base_agent.documents.models import DocumentRecord
@@ -24,14 +32,9 @@ from knowledge_base_agent.retrieval.chunking import DocumentChunker
 from knowledge_base_agent.retrieval.document_source import LocalDocumentSource
 from knowledge_base_agent.retrieval.index_catalog import IndexCatalog
 from knowledge_base_agent.retrieval.index_service import IndexService, current_recipe
-from knowledge_base_agent.retrieval.models import CorpusSnapshot, IndexScope
-from knowledge_base_agent.retrieval.token_budget import TokenBudget, digest
+from knowledge_base_agent.retrieval.models import CorpusSnapshot
+from knowledge_base_agent.retrieval.token_budget import TokenBudget
 
-ACCEPT_DB = "knowledge_base_agent_stage5b_accept"
-ACCEPT_MILVUS_DB = "kba_stage5b_accept"
-ACCEPT_DIR = "data/stage5b_accept"
-ACCEPT_PREFIX = "kba_5b_accept"
-ACCEPT_USER = "stage5b_accept_user"
 Report = dict[str, Any]
 
 
@@ -76,32 +79,7 @@ def _guard(settings: Settings, args: argparse.Namespace) -> None:
         return
     if not args.plan:
         raise RetrievalError("业务环境仅开放只读计划", code="INDEX_BUSINESS_READ_ONLY")
-    if (
-        settings.mongo.database == ACCEPT_DB
-        or settings.app.default_user_id == ACCEPT_USER
-        or settings.retrieval.collection_prefix == ACCEPT_PREFIX
-        or (PROJECT_ROOT / settings.app.data_dir).resolve() == (PROJECT_ROOT / ACCEPT_DIR).resolve()
-    ):
-        raise RetrievalError("业务计划混入验收配置", code="INDEX_PROFILE_MISMATCH")
-
-
-def index_scope(settings: Settings, storage: LocalStorage) -> IndexScope:
-    user = settings.app.default_user_id
-    # 不将 URI 或密钥写入清单。Mongo 只取集群地址，排除认证信息及连接参数。
-    cluster = settings.mongo.uri.get_secret_value().split("://", 1)[-1].rsplit("@", 1)[-1]
-    return IndexScope(
-        user_key=hashlib.sha256(user.encode("utf-8")).hexdigest(),
-        prefix=settings.retrieval.collection_prefix,
-        environment=digest(
-            [
-                cluster.split("/", 1)[0].split("?", 1)[0].lower(),
-                settings.mongo.database,
-                os.path.normcase(str(storage.root)),
-                settings.milvus.uri.strip().rstrip("/"),
-                ACCEPT_MILVUS_DB if settings.mongo.database == ACCEPT_DB else "default",
-            ]
-        ),
-    )
+    business_storage(settings)
 
 
 class _One:
