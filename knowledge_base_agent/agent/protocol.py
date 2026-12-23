@@ -4,6 +4,9 @@ from typing import Protocol
 
 from pydantic import BaseModel, Field
 
+from knowledge_base_agent.conversations.history import HistoryTurn as HistoryTurn
+from knowledge_base_agent.conversations.history import HistoryWindow
+
 
 class AgentContext(BaseModel):
     """一次 Agent 请求的输入上下文。"""
@@ -12,6 +15,7 @@ class AgentContext(BaseModel):
     request_id: str = Field(min_length=1)
     query: str = Field(min_length=1)
     user_id: str = Field(default="default_user", min_length=1)
+    history: HistoryWindow = Field(default=(), repr=False)
 
 
 class AgentResult(BaseModel):

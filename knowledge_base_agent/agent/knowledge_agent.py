@@ -3,7 +3,7 @@
 import logging
 from uuid import uuid4
 
-from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tracers.context import _tracing_v2_is_enabled
 from langgraph.errors import GraphRecursionError
@@ -128,6 +128,28 @@ def _validate_final_state(
     }
 
 
+def _current_turn_view(state: AgentState, prefix: tuple[BaseMessage, ...]) -> AgentState:
+    """验证完整输入前缀后移除历史，仅供原有当轮结果与引用校验使用。"""
+    messages = state["messages"]
+    if len(messages) != len(prefix) + state["llm_calls"] + state["tool_calls"]:
+        raise _invalid_final_state_error()
+
+    for expected, actual in zip(prefix, messages, strict=False):
+        # add_messages 为输入消息分配 id。其余字段（含工具调用和元数据）必须保持原样。
+        if (
+            type(actual) is not type(expected)
+            or actual.model_copy(update={"id": expected.id}) != expected
+        ):
+            raise _invalid_final_state_error()
+
+    if state["tool_calls"] and (
+        not isinstance(messages[-3], AIMessage) or not isinstance(messages[-2], ToolMessage)
+    ):
+        raise _invalid_final_state_error()
+    # prefix = system + h 对问答 + 本轮问题。保留原始工具消息及其证据对象。
+    return {**state, "messages": [messages[0], *messages[len(prefix) - 1 :]]}
+
+
 def _build_agent_result(
     state: AgentState,
     policy: RetrievalPolicy | None,
@@ -205,6 +227,9 @@ class KnowledgeAgent:
             if initial_state["user_id"] != policy.user_id:
                 raise AgentError("请求用户与知识库不符", code="AGENT_USER_MISMATCH")
 
+        # 图可能原地修改输入消息。先保留独立副本，空历史沿用原校验路径。
+        inputs = initial_state["messages"]
+        prefix = tuple(m.model_copy(deep=True) for m in inputs) if len(inputs) > 2 else ()
         config: RunnableConfig = {
             "recursion_limit": GRAPH_RECURSION_LIMIT,
         }
@@ -240,6 +265,8 @@ class KnowledgeAgent:
             context,
         )
 
+        if prefix:
+            final_state = _current_turn_view(final_state, prefix)
         result = _build_agent_result(final_state, policy, run_id)
 
         logger.debug("KnowledgeAgent run completed")
