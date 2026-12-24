@@ -1,6 +1,6 @@
 """从业务轮次投影出本次请求可使用的纯文本历史。"""
 
-from typing import Annotated, Final
+from typing import TYPE_CHECKING, Annotated, Final
 
 from pydantic import (
     AfterValidator,
@@ -12,16 +12,17 @@ from pydantic import (
     field_validator,
 )
 
-from knowledge_base_agent.conversations.models import (
+from knowledge_base_agent.conversations.text import (
     MAX_HISTORY_CHARS,
     MAX_HISTORY_TURNS,
     MAX_QUERY_CHARS,
-    CompletedTurn,
-    ProcessingTurn,
     Text,
 )
-from knowledge_base_agent.conversations.protocol import ConversationRepository
 from knowledge_base_agent.core.exceptions import RepositoryError
+
+if TYPE_CHECKING:
+    from knowledge_base_agent.conversations.models import ProcessingTurn
+    from knowledge_base_agent.conversations.protocol import ConversationRepository
 
 
 def _without_refs(text: str) -> str:
@@ -71,9 +72,12 @@ HISTORY_ADAPTER: Final[TypeAdapter[HistoryWindow]] = TypeAdapter(
 
 
 def load_history(
-    repository: ConversationRepository, pending: ProcessingTurn
+    repository: "ConversationRepository", pending: "ProcessingTurn"
 ) -> tuple[HistoryTurn, ...]:
     """占位后读取最近成功轮次。出现超长或清理后为空的轮次时停止向前取。"""
+    # Agent 只需要上面的纯文本类型。读取业务轮次时才加载持久化模型。
+    from knowledge_base_agent.conversations.models import CompletedTurn
+
     recent = repository.recent_completed(
         pending.session_id, before_turn=pending.turn_no, limit=MAX_HISTORY_TURNS
     )

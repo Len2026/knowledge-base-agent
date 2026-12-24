@@ -5,7 +5,7 @@ English | [简体中文](README.md)
 A personal knowledge-base-centered AI agent project built with Python, LangChain, and LangGraph. It is being developed incrementally to support LLM conversations, tool calling, knowledge retrieval, and session management.
 
 > Current version: 0.1.0  
-> Stage 5B implements isolated retrieval and Agent citations. P0 APIs and session management are still in development.
+> Stage 6 adds a local non-streaming API and persistent MongoDB sessions. Session operations and completed-request replay are available by default. Remote inference requires explicit consent.
 
 ## Overview
 
@@ -35,6 +35,7 @@ The project follows an incremental development approach, starting with applicati
 - [x] Stage integration tests from the HTTP protocol boundary to AgentResult
 - [x] Single-file ingestion, MongoDB state tracking, deduplication, retries and local Manifest V1 validation
 - [x] Structured chunking, retrieval, reranking, versioned publication, citations and isolated evaluation
+- [x] Local FastAPI, persistent sessions and messages, idempotent replay and interrupted-turn recovery
 - [x] Automated testing and code quality checks
 
 ## Technology Stack
@@ -48,8 +49,8 @@ The project follows an incremental development approach, starting with applicati
 | Model providers | DeepSeek, Qwen |
 | Data validation | Pydantic |
 | HTTP clients | httpx, httpx2 |
-| API framework | FastAPI (business endpoints pending) |
-| Business database | MongoDB (document metadata and ingestion state) |
+| API framework | FastAPI, Uvicorn 0.57.0 |
+| Business database | MongoDB (documents, sessions and chat turns) |
 | Vector database | Milvus 2.5.5 with PyMilvus 3.0.4 |
 | Testing | pytest |
 | Code quality | Ruff, mypy |
@@ -61,7 +62,9 @@ knowledge-base-agent/
 ├── knowledge_base_agent/
 │   ├── agent/          # Agent interfaces, state, nodes, routing, graph, and entry point
 │   ├── config/         # Application configuration
-│   ├── bootstrap/      # Retrieval agent assembly
+│   ├── api/            # Local routes, schemas and HTTP error mapping
+│   ├── bootstrap/      # Retrieval Agent assembly and chat lifecycle
+│   ├── conversations/  # Session storage, history window and chat service
 │   ├── core/           # Exceptions, logging, and infrastructure
 │   ├── documents/      # Models, repository, parsers, local storage and ingestion service
 │   ├── integrations/   # MinerU, BGE, Milvus
@@ -69,7 +72,7 @@ knowledge-base-agent/
 │   ├── retrieval/      # Chunking, indexing, search and evaluation
 │   └── tools/          # Tool registry, execution, and calling loop
 ├── eval/stage5b/       # Qinghe corpus, development and fixed questions
-├── scripts/            # Import, index, search, evaluation and verification CLIs
+├── scripts/            # Import, retrieval, serving, isolated checks and recovery
 ├── test/               # Unit, graph-level, and stage integration tests
 ├── .env.example        # Environment configuration template
 ├── main.py             # Application bootstrap
@@ -88,7 +91,7 @@ flowchart TD
     C -->|Direct response| E([END])
 ```
 
-`KnowledgeAgent(client, executor)` constructs and reuses a real compiled LangGraph graph. The asynchronous `await agent.run(context)` entry point accepts an `AgentContext` and returns an `AgentResult`. Each invocation builds independent initial state. There is no checkpointer or conversation history retained across requests at this stage.
+`KnowledgeAgent(client, executor)` reuses a compiled graph. `await agent.run(context)` accepts an `AgentContext` and returns an `AgentResult`. The service passes optional `history` into a fresh state for each run. MongoDB holds business history. The graph runs without a checkpointer.
 
 | Runtime constraint | Current value |
 |---|---:|
@@ -159,10 +162,10 @@ Never commit a `.env` file containing real API keys.
 ### 5. Initialize the Application
 
 ```bash
-uv run python main.py
+uv run --locked python -m main
 ```
 
-The current entry point initializes application configuration and infrastructure. A production API server has not yet been implemented.
+This entry point checks configuration and initialization. Use `scripts.serve_api` below to start the server.
 
 ## Document ingestion (Stage 5A)
 
@@ -283,6 +286,100 @@ uv run --locked --offline python -B -X utf8 -m scripts.evaluate_retrieval --prof
 ```
 
 Use `deepseek-flash` for all 20 questions and `qwen4-max` for Q01, Q08, Q13 and Q20. Require exactly one search and at most two logical model calls per case. DeepSeek must complete all 20 tool loops, answer at least 14/16 positives with correct facts and citations, and safely abstain on 4/4 negatives. Qwen must pass 4/4. `REVIEW_REQUIRED` means each claim still needs a human check, especially the direction of historical changes. Reject fabricated, cross-user or unsupported citations.
+
+## Stage 6 · Local sessions and non-streaming API
+
+### Start the server and check readiness
+
+Open a separate PowerShell 7 window in the project root. Set `MONGODB_URI`, the business `MONGODB_DATABASE`, `DEFAULT_USER_ID` and `DATA_DIR`. The server uses one configured identity. Startup connects to MongoDB and ensures indexes on `sessions` and `chat_turns`. Connection or index initialization failure aborts startup. Keep business, acceptance and Qinghe evaluation settings separate.
+
+```powershell
+uv run --locked --offline python -B -m scripts.serve_api
+```
+
+Defaults are `API_HOST=127.0.0.1` and `API_PORT=8000`. Allowed hosts are `127.0.0.1`, `::1` and `localhost` mapped to IPv4 loopback. Uvicorn 0.57.0 uses one worker with reload, proxy headers and access logging disabled. There is no multi-user authentication. Keep the service off public tunnels and reverse proxies. `STARTING` indicates startup is in progress.
+
+The default mode supports session creation, reads and completed-request replay. New inference is disabled. Expect live 200 and ready 503 with `sessions_ready=true` and `chat_ready=false`. The following commands in a second window create one business session. For isolated verification only, skip to the end of this section.
+
+```powershell
+$base = 'http://127.0.0.1:8000'
+$root = "$base/api/v1/sessions"
+Invoke-RestMethod "$base/health/live" -NoProxy
+Invoke-RestMethod "$base/health/ready" -NoProxy -SkipHttpErrorCheck
+$create = @{ creation_id = [guid]::NewGuid().ToString('D') } | ConvertTo-Json
+$session = Invoke-RestMethod $root -NoProxy -Method Post -ContentType 'application/json' -Body $create
+$sid = $session.session_id
+Invoke-RestMethod "$root/$sid/messages" -NoProxy
+```
+
+Only after approving disclosure of questions, selected history and evidence, stop the original process and start `uv run --locked --offline python -B -m scripts.serve_api --allow-remote-context`. Each message POST also requires the JSON boolean `allow_remote_context=true`. Disable external tracing. Check for ready 200 after configuring the LLM, Milvus, BGE, the user's active index, a matching `agent-calibration.json` and `RETRIEVAL_MIN_SCORE`. Restart after an observed index change, even after rollback. Stage 5B restrictions on business index and calibration publication still apply. Never reuse the evaluation threshold for personal data.
+
+### Eight HTTP operations
+
+`S` stands for `/api/v1/sessions`. POST accepts JSON objects and rejects unknown fields, duplicate keys and client-supplied users, history or models. Use canonical lowercase hyphenated UUIDv4 IDs. Timestamps are UTC with millisecond storage precision.
+
+| Method and path | Contract |
+|---|---|
+| `GET /health/live` | Process liveness, returns `{"status":"alive"}` |
+| `GET /health/ready` | Returns `sessions_ready`, `chat_ready` and `code`. Degraded service returns 503 without inference |
+| `POST S` | Required `creation_id`, optional `title` of 1–80 trimmed characters, default “新会话”. First creation 201, replay 200 |
+| `GET S` | `limit` defaults to 20, range 1–100. Newest sessions first. Pass `next_cursor` unchanged as `cursor` |
+| `GET S/{session_id}` | Returns `session_id`, `title` and `created_at` |
+| `POST S/{session_id}/messages` | Send `request_id`, `query` of 1–2000 trimmed characters and `allow_remote_context`. Success 200 |
+| `GET S/{session_id}/messages` | `limit_turns` defaults to 20, range 1–50. Complete turns in ascending order within a page. Pass `next_before_turn` as `before_turn` for older turns |
+| `GET S/{session_id}/requests/{request_id}` | Returns `status`, turn number, request ID and a successful `result` or failure `error_code` |
+
+The example below reuses `$root` and `$sid` in the second window. It can send a real question and incur charges. Run it only with ready 200 and explicit permission for this request. Keep `$rid` and `$body`. After a timeout, run the last line first.
+
+```powershell
+$rid = [guid]::NewGuid().ToString('D')
+$body = @{ request_id = $rid; query = 'What does the document say?'; allow_remote_context = $true } | ConvertTo-Json
+Invoke-RestMethod "$root/$sid/messages" -NoProxy -Method Post -ContentType 'application/json' -Body $body
+Invoke-RestMethod "$root/$sid/requests/$rid" -NoProxy -SkipHttpErrorCheck
+```
+
+A successful response includes `session_id`, `request_id`, `turn_no`, `user_message_id`, `assistant_message_id`, `user_seq`, `assistant_seq`, `completed_at`, `answer` and `sources`. Sequence numbers are `2n-1` and `2n`. Failed turns can leave gaps. Only current-turn evidence is returned in first-citation order, preserving all 13 Stage 5B snapshot fields and numeric strings. Direct answers and insufficient evidence return `sources=[]`.
+
+### Persistence, idempotency and recovery
+
+MongoDB stores business records. A `PROCESSING` claim holds identity and a query digest. `COMPLETED` writes the pair atomically in one document. `FAILED` retains failure metadata and a safe error code without partial messages. `AgentContext.history` takes up to six recent successful pairs and 6000 original characters, stopping at the first pair that does not fit. Old references are stripped and pairs presented chronologically, excluding tools and sources. Each run rebuilds the six-field `AgentState`. SQLite checkpointing is deferred to P1.
+
+One inference can run per session and two across the process, with a 180-second chat budget. Creation keys are scoped to a user and request keys to a user and session. Matching keys and normalized content replay completed results with `Idempotent-Replayed: true` and no new inference. Changed content under the same key returns 409. The server can still complete a disconnected request. Check the original ID first.
+
+The `error` object contains `code`, `message`, `request_id`, `cause_code` and `next_action`. Check input for 400/405/415/422, consent for 403, resource identity for 404, conflicts or failed requests for 409, capacity or upstream limits for 429, answer/tool/citation failures for 502, service or write status for 503 and timeouts for 504. Unexpected errors return 500. Follow `next_action`.
+
+- `fix_input` asks for corrected input, `retry_same` for a later retry with the same key and `check_service` for dependency checks.
+- `check_request` requires looking up the original ID. Wait while processing. Avoid a new key when the write outcome is uncertain.
+- `new_request` calls for a new key after confirmed failure. A failed key returns 409 `REQUEST_FAILED`.
+
+For an orphaned turn, stop the original server and verify no work is still running. List pending turns and verify the configured user, database and both IDs. Set `$sid` and `$rid` to the exact target. The second command writes `FAILED / INTERRUPTED` without resending the question.
+
+```powershell
+uv run --locked --offline python -B -m scripts.recover_chat --list
+# Only after verifying the target and stopping the service:
+# uv run --locked --offline python -B -m scripts.recover_chat --mark-interrupted --session-id $sid --request-id $rid --confirm-stopped
+```
+
+### Isolated checks and model consent
+
+Start MongoDB in the VM. In a separate window use a single-node Mongo URI for `192.168.10.150:27017` without custom query parameters. Preflight is read-only. The second command starts a temporary loopback server and tests concurrency, failure, replay, disconnect lookup and server restart with a deterministic Agent substitute. It retains synthetic sessions and indexes only in the named acceptance database. No LLM is called.
+
+```powershell
+$oldDatabase = $env:MONGODB_DATABASE
+try {
+    $env:MONGODB_DATABASE = 'knowledge_base_agent_stage6_accept'
+    uv run --locked --offline python -B -m scripts.check_chat_api --profile acceptance --check
+    if ($LASTEXITCODE) { throw 'Preflight failed' }
+    uv run --locked --offline python -B -m scripts.check_chat_api --profile acceptance --mongo-http
+    if ($LASTEXITCODE) { throw 'Acceptance failed' }
+} finally {
+    $env:MONGODB_DATABASE = $oldDatabase
+}
+```
+
+Use a fresh window with the Stage 5B Qinghe user, directory, database and collection prefix. Set `RETRIEVAL_DEVICE=cpu`, `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1`. Run `uv run --locked --offline python -B -m scripts.check_chat_api --profile eval --check` to verify the existing corpus, active build, loaded Milvus collection and calibration record. This read-only check loads local models without remote inference. Stop on any mismatch.
+
+Live models require separate authorization. Set the matching `RETRIEVAL_MIN_SCORE` only in that window. Replace `--check` with `--agent --provider deepseek --allow-remote-context` or the separately approved Qwen equivalent for a live run. Only synthetic questions, necessary history and excerpts are used. The evaluation corpus remains read-only and sessions go to the Stage 6 acceptance database. Review facts and citations by session ID. Record preflight, model, manual review and personal-data results separately.
 
 ## LLM Verification
 
@@ -406,9 +503,32 @@ uv run pytest -v
 
 The default test suite does not access live LLM APIs. Some dependency verification tests require configured local MongoDB and Milvus services. Slow model-loading tests are excluded by default.
 
-### Stage 5B acceptance
+### Stage 6 acceptance
 
-There are 16 integration tests, 44 across Stages 4, 5A and 5B, and 160 in the Stage 5B suite. The default target is 823 passed, 2 deselected and 0 skipped, including two tokenizers dependency checks added in 5B.4. Export database settings and local model paths into the test process. Run both slow model tests separately. Both live database checks must pass.
+In PowerShell 7 point `TEMP`, `TMP`, `TMPDIR` and tool caches at a writable E-drive folder outside the repository. Stage 5B atomic report tests require hard-link permissions on Windows. Offline integration uses in-process ASGI, the real Agent graph and synthetic SDK responses. Run the 16 Stage 6.8 cases, the 152 Stage 6 cases (150 plus two Uvicorn checks) and the 60 cross-stage integration cases. These groups overlap.
+
+```powershell
+uv run --locked --offline pytest test/test_stage6_integration.py -v -rs --tb=short
+$stage6Tests = (Get-ChildItem -LiteralPath .\test -Filter 'test_stage6_*.py' -File).FullName
+uv run --locked --offline pytest @stage6Tests test/test_dependencies.py -k 'test_stage6 or uvicorn' -q -rs --tb=short
+uv run --locked --offline pytest test/test_stage4_integration.py test/test_stage5a_integration.py test/test_stage5b_integration.py test/test_stage6_integration.py -q -rs --tb=short
+uv run --locked --offline ruff check .
+uv run --locked --offline ruff format --check .
+uv run --locked --offline mypy .
+uv run --locked --offline mypy --platform win32 .
+git diff --check
+```
+
+At closeout, start both VM services and configure MongoDB and Milvus. Require two passing connectivity checks. The default full-suite target is **975 passed, 2 deselected, 0 skipped** (823 + 152). A skipped probe is unverified. The two slow local-model tests and separately authorized live inference are outside this count.
+
+```powershell
+uv run --locked --offline pytest test/test_dependencies.py -k 'mongodb_ping or milvus_list_collections' -v -rs
+uv run --locked --offline pytest -q -rs --tb=short
+```
+
+### Stage 5B acceptance baseline
+
+At Stage 5B closeout there were 16 integration cases, 44 across three stages and 160 in Stage 5B. The default run recorded 823 passed and 2 deselected. The following commands are historical. Use Stage 6 for the current target. Run slow tests separately when local model loading is intended.
 
 ```powershell
 uv run --locked --offline pytest test/test_stage5b_integration.py -v
@@ -462,16 +582,16 @@ uv pip check
 | 3 | Tool Calling and Tool Registry | Completed |
 | 4 | LangGraph single-agent loop | Completed |
 | 5A | Document ingestion | Completed |
-| 5B | Knowledge retrieval and citations | Implemented, subject to acceptance gates |
-| 6 | API and basic session management | Planned |
+| 5B | Knowledge retrieval and citations | Completed |
+| 6 | Local API and persistent sessions | Implemented, final acceptance pending |
 
 ## Current Limitations
 
 - P0 currently supports only a single-tool execution loop. Multi-tool collaboration is not implemented.
 - KnowledgeAgent currently provides only an asynchronous execution entry point.
-- Checkpointing and persistent cross-request memory are not yet implemented.
+- SQLite checkpointing is planned for P1. In-graph execution cannot yet resume.
 - A single fixed user is supported. Business index writes and calibration publication are unavailable through the CLI. Validate personal data separately.
-- Production FastAPI conversation endpoints and persistent session management are not yet available.
+- Only a loopback, non-streaming API is available. Multi-user authentication, SSE and multiple agents are out of scope.
 - The project is under active development and has no formal release yet.
 
 ## Development Milestones
@@ -481,6 +601,6 @@ uv pip check
 - `stage-3-complete`: Tool Calling and Tool Registry
 - `stage-4-complete`: LangGraph single-agent loop
 - `stage-5a-complete`: Document ingestion and Manifest V1
-- Create `stage-5b-complete` only after retrieval, live Agent checks, manual citation review and full regression pass.
+- `stage-5b-complete` records retrieval and citations. The Stage 6 tag awaits full regression and review of live checks.
 
 Stage tags are development milestones rather than separate software releases.

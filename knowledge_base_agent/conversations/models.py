@@ -16,10 +16,21 @@ from pydantic import (
     model_validator,
 )
 
+from knowledge_base_agent.conversations.text import (
+    MAX_HISTORY_CHARS as MAX_HISTORY_CHARS,
+)
+from knowledge_base_agent.conversations.text import (
+    MAX_HISTORY_TURNS as MAX_HISTORY_TURNS,
+)
+from knowledge_base_agent.conversations.text import (
+    MAX_QUERY_CHARS as MAX_QUERY_CHARS,
+)
+from knowledge_base_agent.conversations.text import (
+    Text as Text,
+)
 from knowledge_base_agent.documents.models import (
     SHA256,
     FileName,
-    NonBlank,
     PositiveInt,
     UTCDateTime,
     UUID4String,
@@ -29,9 +40,6 @@ from knowledge_base_agent.tools.evidence import sha
 
 DEFAULT_TITLE: Final = "新会话"
 MAX_TITLE_CHARS: Final = 80
-MAX_QUERY_CHARS: Final = 2_000
-MAX_HISTORY_TURNS: Final = 6
-MAX_HISTORY_CHARS: Final = 6_000
 MAX_IN_FLIGHT: Final = 2
 CHAT_TIMEOUT_SECONDS: Final = 180
 MAX_TURN_BYTES: Final = 1_048_576
@@ -40,12 +48,6 @@ MAX_TURN_BYTES: Final = 1_048_576
 def _milliseconds(value: datetime) -> datetime:
     """先由 5A 的 UTCDateTime 统一时区，再对齐 BSON 精度。"""
     return value.replace(microsecond=value.microsecond // 1000 * 1000)
-
-
-def _no_nul(value: str) -> str:
-    if "\x00" in value:
-        raise ValueError("正文不能包含 NUL")
-    return value
 
 
 def _trimmed(value: str) -> str:
@@ -60,7 +62,6 @@ def query_digest(query: str) -> str:
 
 
 Timestamp = Annotated[UTCDateTime, AfterValidator(_milliseconds)]
-Text = Annotated[NonBlank, AfterValidator(_no_nul)]
 Title = Annotated[Text, Field(max_length=MAX_TITLE_CHARS), AfterValidator(_trimmed)]
 _PositiveString = Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]*$", max_length=19)]
 _Offset = Annotated[str, StringConstraints(pattern=r"^(0|[1-9][0-9]*)$", max_length=19)]

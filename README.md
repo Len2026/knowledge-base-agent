@@ -5,7 +5,7 @@
 一个以个人知识库为核心的 AI Agent 项目，采用 Python、LangChain 和 LangGraph 技术体系，逐步实现大模型对话、工具调用、知识库检索与会话管理能力。
 
 > 当前版本：0.1.0  
-> 已实现阶段 5B 的隔离检索与 Agent 引用。P0 API 和会话管理仍在开发中。
+> 阶段 6 已实现本机非流式 API 和 MongoDB 会话持久化。默认只开放会话读写及已完成请求回放，远端问答需单独授权。
 
 ## 项目简介
 
@@ -35,6 +35,7 @@ Knowledge Base Agent 面向个人知识管理与智能问答场景，目标是�
 - [x] HTTP 协议边界至 AgentResult 的阶段集成测试
 - [x] 单文件导入、MongoDB 状态管理、指纹去重、失败重试和本地 Manifest V1 产物校验
 - [x] 结构化切片、双模型检索、索引发布与回滚、引用回填和隔离评测
+- [x] 本机 FastAPI、业务会话与消息持久化、幂等回放和挂起轮次恢复
 - [x] 自动化测试与工程质量检查
 
 ## 技术栈
@@ -48,8 +49,8 @@ Knowledge Base Agent 面向个人知识管理与智能问答场景，目标是�
 | 模型提供商 | DeepSeek、Qwen |
 | 数据校验 | Pydantic |
 | HTTP 客户端 | httpx、httpx2 |
-| API 框架 | FastAPI（待实现业务接口） |
-| 业务数据库 | MongoDB（文档元数据与导入状态） |
+| API 框架 | FastAPI、Uvicorn 0.57.0 |
+| 业务数据库 | MongoDB（文档、会话、问答轮次） |
 | 向量数据库 | Milvus 2.5.5，PyMilvus 3.0.4 |
 | 自动化测试 | pytest |
 | 代码质量 | Ruff、mypy |
@@ -61,7 +62,9 @@ knowledge-base-agent/
 ├── knowledge_base_agent/
 │   ├── agent/          # Agent 接口、状态、节点、路由、编译图与统一入口
 │   ├── config/         # 应用配置管理
-│   ├── bootstrap/      # 检索 Agent 装配
+│   ├── api/            # 本机路由、请求响应模型与错误映射
+│   ├── bootstrap/      # 检索 Agent 装配和会话资源生命周期
+│   ├── conversations/  # 会话仓储、历史窗口和对话服务
 │   ├── core/           # 异常与日志等基础设施
 │   ├── documents/      # 文档模型、仓储、解析器、本地存储与导入服务
 │   ├── integrations/   # MinerU, BGE, Milvus
@@ -69,7 +72,7 @@ knowledge-base-agent/
 │   ├── retrieval/      # 切片、索引、查询和评测
 │   └── tools/          # 工具注册、执行与调用闭环
 ├── eval/stage5b/       # Qinghe corpus, development and fixed questions
-├── scripts/            # Import, index, search, evaluation and verification CLIs
+├── scripts/            # 导入、检索、服务启动、隔离验收与恢复
 ├── test/               # 单元、图级与阶段集成测试
 ├── .env.example        # 环境变量配置示例
 ├── main.py             # 应用初始化入口
@@ -88,7 +91,7 @@ flowchart TD
     C -->|普通回答| E([END])
 ```
 
-`KnowledgeAgent(client, executor)` 构建并复用真实的 LangGraph 编译图，通过 `await agent.run(context)` 接收 `AgentContext` 并返回 `AgentResult`。每次运行独立构建初始状态；当前不使用 Checkpointer，不保留跨请求的对话历史。
+`KnowledgeAgent(client, executor)` 复用编译图。`await agent.run(context)` 接收 `AgentContext`，返回 `AgentResult`。服务层将可选的 `history` 传入本轮独立状态。业务历史保存在 MongoDB，图本身未使用 Checkpointer。
 
 | 运行约束 | 当前值 |
 |---|---:|
@@ -159,10 +162,10 @@ DASHSCOPE_BASE_URL=
 ### 5. 应用初始化
 
 ```bash
-uv run python main.py
+uv run --locked python -m main
 ```
 
-当前入口用于应用配置与基础设施初始化，尚未启动正式 API 服务。
+该入口检查配置与初始化。启动服务请使用下文的 `scripts.serve_api`。
 
 ## 文档导入（阶段 5A）
 
@@ -283,6 +286,100 @@ uv run --locked --offline python -B -X utf8 -m scripts.evaluate_retrieval --prof
 ```
 
 DeepSeek 使用 `deepseek-flash` 跑 20 题，Qwen 使用 `qwen4-max` 抽查 Q01、Q08、Q13、Q20。每题恰好调用一次知识检索，最多两次逻辑模型调用。主验要求工具闭环 20/20、事实和引用同时正确至少 14/16、负例安全拒答 4/4。Qwen 要求 4/4。`REVIEW_REQUIRED` 表示仍需逐条确认引用支持事实，特别注意新旧制度的时间方向。不存在的来源、跨用户或伪引均不允许。
+
+## 阶段 6 · 本机会话与非流式 API
+
+### 启动与就绪
+
+在项目根目录打开独立的 PowerShell 7 窗口。配置 `MONGODB_URI`、业务 `MONGODB_DATABASE`、`DEFAULT_USER_ID` 和 `DATA_DIR`。服务只接受固定用户。启动会连接 MongoDB 并确保 `sessions` 和 `chat_turns` 索引，连接或索引初始化失败会中止启动。禁止混用业务、隔离验收和青禾评测配置。
+
+```powershell
+uv run --locked --offline python -B -m scripts.serve_api
+```
+
+默认 `API_HOST=127.0.0.1`、`API_PORT=8000`。只接受 `127.0.0.1`、`::1` 或映射到 IPv4 回环的 `localhost`。Uvicorn 0.57.0 固定单 worker，关闭自动重载、代理头和访问日志。没有多用户认证，请勿通过隧道或反向代理对外开放。`STARTING` 仅表示正在启动。
+
+默认模式支持创建、读取会话及回放已完成请求，问答未启用。此时存活检查返回 200，就绪检查返回 503，`sessions_ready=true`、`chat_ready=false`。在第二个窗口执行下例会创建一条业务会话。若只需隔离验收，跳至本节末尾。
+
+```powershell
+$base = 'http://127.0.0.1:8000'
+$root = "$base/api/v1/sessions"
+Invoke-RestMethod "$base/health/live" -NoProxy
+Invoke-RestMethod "$base/health/ready" -NoProxy -SkipHttpErrorCheck
+$create = @{ creation_id = [guid]::NewGuid().ToString('D') } | ConvertTo-Json
+$session = Invoke-RestMethod $root -NoProxy -Method Post -ContentType 'application/json' -Body $create
+$sid = $session.session_id
+Invoke-RestMethod "$root/$sid/messages" -NoProxy
+```
+
+只有允许发送问题、选中的历史和检索片段时，才在停止原进程后用 `uv run --locked --offline python -B -m scripts.serve_api --allow-remote-context` 启动。仍需每次 POST 提问时显式提供 JSON 布尔值 `allow_remote_context=true`。关闭外部跟踪。配置 LLM、Milvus、BGE、本用户活动索引、匹配的 `agent-calibration.json` 和 `RETRIEVAL_MIN_SCORE` 后再核对 ready 200。观察到切版时需重启装配，即使已回滚。个人库索引和校准发布仍受 5B 限制，禁止套用评测阈值。
+
+### 8 个 HTTP 接口
+
+下表中 `S` 代表 `/api/v1/sessions`。POST 只接受 JSON 对象，拒绝未声明字段、重复键和客户端指定的用户、历史或模型。ID 使用标准小写连字符 UUIDv4，时间为 UTC，按毫秒存储。
+
+| 方法与路径 | 契约 |
+|---|---|
+| `GET /health/live` | 进程存活，返回 `{"status":"alive"}` |
+| `GET /health/ready` | 返回 `sessions_ready`、`chat_ready`、`code`。降级时 503，不触发模型推理 |
+| `POST S` | 必填 `creation_id`，可选 `title`，去空白后 1–80 字符，默认“新会话”。首次 201，重放 200 |
+| `GET S` | `limit` 默认 20，范围 1–100。按创建时间倒序，下一页原样传回 `cursor=next_cursor` |
+| `GET S/{session_id}` | 返回 `session_id`、`title` 和 `created_at` |
+| `POST S/{session_id}/messages` | 提交 `request_id`、`query`、`allow_remote_context`，去空白后 1–2000 字符，成功 200 |
+| `GET S/{session_id}/messages` | `limit_turns` 默认 20，范围 1–50。只返回完整轮，页内升序。用 `before_turn=next_before_turn` 向前翻页 |
+| `GET S/{session_id}/requests/{request_id}` | 返回 `status`、轮号、请求 ID，以及成功的 `result` 或失败的 `error_code` |
+
+以下示例沿用第二个窗口的 `$root`、`$sid`，会发起真实问答并可能产生费用。仅在就绪且本次外发已获授权后执行。保留 `$rid` 与 `$body`，超时后先运行最后一行。
+
+```powershell
+$rid = [guid]::NewGuid().ToString('D')
+$body = @{ request_id = $rid; query = 'What does the document say?'; allow_remote_context = $true } | ConvertTo-Json
+Invoke-RestMethod "$root/$sid/messages" -NoProxy -Method Post -ContentType 'application/json' -Body $body
+Invoke-RestMethod "$root/$sid/requests/$rid" -NoProxy -SkipHttpErrorCheck
+```
+
+成功响应包含 `session_id`、`request_id`、`turn_no`、`user_message_id`、`assistant_message_id`、`user_seq`、`assistant_seq`、`completed_at`、`answer` 和 `sources`。序号按 `2n-1`、`2n` 分配，失败轮可留下空号。只有本轮实际引用的证据按首次引用顺序返回，保留 5B 的 13 字段快照和数字字符串。直答或证据不足时 `sources=[]`。
+
+### 持久化、幂等与恢复
+
+MongoDB 保存业务数据。`PROCESSING` 占位记录身份和问题摘要。`COMPLETED` 在一个文档内原子写入问答对，`FAILED` 只保留失败元数据和安全错误码，不写半轮。组装 `AgentContext.history` 时从最新成功轮向前读取，最多 6 轮、共 6000 个原文字符，遇到放不下的整轮即停止。清理旧引用编号后按时间正序输入，排除历史工具消息和来源。六字段 `AgentState` 每次重建。SQLite Checkpointer 留到 P1。
+
+同一会话最多一个问答在途，进程内跨会话最多两个。服务问答预算 180 秒。创建键按用户隔离，请求键按用户和会话隔离。相同键与相同规范化内容可回放已完成结果，返回 `Idempotent-Replayed: true`，不再推理。相同键改内容返回 409。客户端断线后服务端仍可能完成，先查原请求。
+
+错误体为 `error` 对象，包含 `code`、`message`、`request_id`、`cause_code`、`next_action`。400/405/415/422 检查请求，403 检查外发授权，404 核对资源，409 检查冲突或已失败的请求，429 检查容量或上游限流，502 检查回答、工具或引用，503 检查服务和写入状态，504 检查超时，500 表示未分类异常。按 `next_action` 操作。
+
+- `fix_input` 修正请求，`retry_same` 稍后重发原键，`check_service` 先恢复依赖。
+- `check_request` 先查询原 ID。仍在处理时等待，写入结果未知时禁止盲目生成新键。
+- `new_request` 确认失败终态后使用新键。旧失败键返回 409 `REQUEST_FAILED`。
+
+仅当原服务已停止且确认无仍在执行的任务时，才手动恢复指定挂起轮。先列出记录，核对固定用户、库和两个 ID。将 `$sid`、`$rid` 设为目标值。第二条命令会写入 `FAILED / INTERRUPTED`，不会重发问题。
+
+```powershell
+uv run --locked --offline python -B -m scripts.recover_chat --list
+# Only after verifying the target and stopping the service:
+# uv run --locked --offline python -B -m scripts.recover_chat --mark-interrupted --session-id $sid --request-id $rid --confirm-stopped
+```
+
+### 隔离验收与模型授权
+
+启动虚拟机 MongoDB。在独立窗口使用 `192.168.10.150:27017` 的单节点 Mongo URI，不带自定义查询参数。预检只读。第二条命令启动临时回环 HTTP 服务，使用确定性 Agent 替身测试并发、失败、回放、断线回查和服务重启。仅在指定隔离库写入合成会话和索引，保留记录，不调用 LLM。
+
+```powershell
+$oldDatabase = $env:MONGODB_DATABASE
+try {
+    $env:MONGODB_DATABASE = 'knowledge_base_agent_stage6_accept'
+    uv run --locked --offline python -B -m scripts.check_chat_api --profile acceptance --check
+    if ($LASTEXITCODE) { throw 'Preflight failed' }
+    uv run --locked --offline python -B -m scripts.check_chat_api --profile acceptance --mongo-http
+    if ($LASTEXITCODE) { throw 'Acceptance failed' }
+} finally {
+    $env:MONGODB_DATABASE = $oldDatabase
+}
+```
+
+青禾联调使用另一窗口，按 5B 的评测配置设置专用用户、目录、数据库和集合前缀，并设置 `RETRIEVAL_DEVICE=cpu`、`HF_HUB_OFFLINE=1`、`TRANSFORMERS_OFFLINE=1`。`uv run --locked --offline python -B -m scripts.check_chat_api --profile eval --check` 只读检查已有语料、活动版、已加载的 Milvus 集合和校准档。它会加载本地模型，不进行远端推理。若未匹配则停止。
+
+真实模型需另行授权。只在该窗口设置匹配的 `RETRIEVAL_MIN_SCORE`。用 `--agent --provider deepseek --allow-remote-context` 或单独获准的 Qwen 参数替换 `--check` 才会发起远端验收。仅使用合成问题、必要历史与片段。评测资料库只读，会话写入 6 阶段隔离库。按会话 ID 人工核对事实和引用。分别记录预检、模型、人工复核和个人库验收结果。
 
 ## LLM 调用验证
 
@@ -406,9 +503,32 @@ uv run pytest -v
 
 默认测试集不调用真实 LLM API，但部分依赖验证测试需要本地配置的 MongoDB 和 Milvus 服务。耗时的模型加载测试默认不执行。
 
-### 阶段 5B 验收
+### 阶段 6 验收
 
-集成 16 项，三个阶段联合 44 项，5B 专项累计 160 项。默认回归目标为 823 passed、2 deselected、0 skipped，包含 5B.4 追加的两项 tokenizers 依赖测试。先将两个数据库连接和本地模型路径导入测试进程环境。两项 slow 模型测试单跑，MongoDB 和 Milvus 连通测试均须通过。
+在 PowerShell 7 中将 `TEMP`、`TMP`、`TMPDIR` 和工具缓存设到仓库外可写的 E 盘目录。Windows 上 5B 原子报告发布测试需要硬链接权限。离线集成使用进程内 ASGI、真实 Agent 图和合成 SDK 响应。先跑 6.8 专项 16 项、阶段 6 累计 152 项（150 项加 2 项 Uvicorn）和跨阶段集成 60 项，各组有重叠。
+
+```powershell
+uv run --locked --offline pytest test/test_stage6_integration.py -v -rs --tb=short
+$stage6Tests = (Get-ChildItem -LiteralPath .\test -Filter 'test_stage6_*.py' -File).FullName
+uv run --locked --offline pytest @stage6Tests test/test_dependencies.py -k 'test_stage6 or uvicorn' -q -rs --tb=short
+uv run --locked --offline pytest test/test_stage4_integration.py test/test_stage5a_integration.py test/test_stage5b_integration.py test/test_stage6_integration.py -q -rs --tb=short
+uv run --locked --offline ruff check .
+uv run --locked --offline ruff format --check .
+uv run --locked --offline mypy .
+uv run --locked --offline mypy --platform win32 .
+git diff --check
+```
+
+收尾时先启动虚拟机的两个服务并配置连接，连通测试须为 2 passed。默认全量目标为 **975 passed、2 deselected、0 skipped**（823 + 152）。跳过连通测试时需单独记录为未验证。两项 slow 本地模型测试与另行授权的真实问答单列。
+
+```powershell
+uv run --locked --offline pytest test/test_dependencies.py -k 'mongodb_ping or milvus_list_collections' -v -rs
+uv run --locked --offline pytest -q -rs --tb=short
+```
+
+### 阶段 5B 历史验收基线
+
+阶段 5B 收尾时集成 16 项，三阶段联合 44 项，5B 累计 160 项。当时默认回归为 823 passed、2 deselected。以下为历史命令，当前全量目标见阶段 6。慢测会加载真实本地模型，按需单独执行。
 
 ```powershell
 uv run --locked --offline pytest test/test_stage5b_integration.py -v
@@ -462,16 +582,16 @@ uv pip check
 | 3 | Tool Calling 与 Tool Registry | 已完成 |
 | 4 | LangGraph 单 Agent 循环 | 已完成 |
 | 5A | 文档导入 | 已完成 |
-| 5B | 知识库检索与来源引用 | 已实现，按验收门槛归档 |
-| 6 | API 与基础会话 | 待开发 |
+| 5B | 知识库检索与来源引用 | 已完成 |
+| 6 | 本机 API 与业务会话 | 已实现，待收尾验收 |
 
 ## 当前限制
 
 - P0 当前仅支持单次工具调用闭环，尚不支持多工具连续协作。
 - KnowledgeAgent 当前只提供异步执行入口。
-- 尚未实现 Checkpointer 与跨请求持久化记忆。
+- SQLite Checkpointer 计划在 P1 接入，本阶段不恢复图内执行位置。
 - 单机固定用户。业务库的写入和校准档发布尚未通过 CLI 开放。评测语料的成绩不能外推到个人库。
-- 尚未提供正式 FastAPI 对话接口和持久化会话管理。
+- 仅提供回环非流式 API。暂不支持多用户认证、SSE 或多 Agent。
 - 项目处于开发阶段，暂未发布正式 Release。
 
 ## 开发里程碑
@@ -481,6 +601,6 @@ uv pip check
 - `stage-3-complete`：Tool Calling 与 Tool Registry
 - `stage-4-complete`：LangGraph 单 Agent 循环
 - `stage-5a-complete`：文档导入与 Manifest V1
-- `stage-5b-complete` 仅在检索、真实 Agent、人工引用复核和全量回归通过后创建。
+- `stage-5b-complete` 对应检索与来源引用。阶段 6 标签待全量回归和真实验收复核后决定。
 
 阶段标签用于记录开发里程碑，不代表独立的软件发行版本。
