@@ -6,8 +6,9 @@ import json
 import logging
 import os
 import re
-from collections.abc import Sequence
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from collections.abc import Iterator, Sequence
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -35,9 +36,11 @@ from knowledge_base_agent.retrieval.evaluation import Gold, Report, check, sha
 from knowledge_base_agent.retrieval.index_catalog import IndexCatalog
 from knowledge_base_agent.retrieval.index_service import IndexService, current_recipe
 from knowledge_base_agent.retrieval.models import (
+    ActiveIndex,
     ChunkMetadata,
     IndexManifest,
     IndexScope,
+    PhysicalIndex,
     SearchDiagnostic,
 )
 from knowledge_base_agent.retrieval.search_service import SearchService
@@ -424,6 +427,39 @@ def _benchmark(service: SearchService, q: str) -> Report:
     )
 
 
+def citation_ids(
+    sources: list[dict[str, str]],
+    meta: dict[str, ChunkMetadata],
+    build: str | None,
+    by_digest: dict[str, tuple[str, str]],
+) -> list[str]:
+    """5B 和 HTTP 验收共用同一原文坐标校验。"""
+    ids = []
+    for s in sources:
+        h = meta[s["chunk_id"]]
+        name, body = by_digest[h.content_sha256]
+        check(
+            s["build_id"] == build
+            and s["document_id"] == h.document_id
+            and s["file_name"] == name
+            and s["excerpt"] == body[h.start_char : h.end_char][:240]
+            and s["content_sha256"] == h.content_sha256
+            and all(
+                s[k] == str(getattr(h, k))
+                for k in (
+                    "attempt_count",
+                    "start_char",
+                    "end_char",
+                    "start_line",
+                    "end_line",
+                )
+            ),
+            "EVAL_CITATION",
+        )
+        ids.append(h.chunk_id)
+    return ids
+
+
 async def _agent(
     cfg: Settings,
     service: SearchService,
@@ -468,29 +504,7 @@ async def _agent(
                         session_id=uuid4().hex, request_id=uuid4().hex, query=q.query, user_id=USER
                     )
                 )
-                ids = []
-                for s in result.sources:
-                    h = meta[s["chunk_id"]]
-                    name, body = by_digest[h.content_sha256]
-                    check(
-                        s["build_id"] == service.expected_build
-                        and s["document_id"] == h.document_id
-                        and s["file_name"] == name
-                        and s["excerpt"] == body[h.start_char : h.end_char][:240]
-                        and s["content_sha256"] == h.content_sha256
-                        and all(
-                            s[k] == str(getattr(h, k))
-                            for k in (
-                                "attempt_count",
-                                "start_char",
-                                "end_char",
-                                "start_line",
-                                "end_line",
-                            )
-                        ),
-                        "EVAL_CITATION",
-                    )
-                    ids.append(h.chunk_id)
+                ids = citation_ids(result.sources, meta, service.expected_build, by_digest)
                 closed += 1
 
                 def compact(text: str) -> str:
@@ -526,6 +540,162 @@ async def _agent(
     )
 
 
+class _LoadedStore(MilvusIndexStore):
+    """6.7 只读验收不调用 load_collection，未加载时由操作人检查 5B 环境。"""
+
+    def ensure_loaded(self, target: PhysicalIndex, collection_id: int) -> None:
+        from pymilvus.client.types import LoadState
+
+        self._identify(target, collection_id)
+        self._ready_index(target.collection)
+        state = self.client.get_load_state(collection_name=target.collection, timeout=10)
+        check(state["state"] == LoadState.Loaded, "EVAL_COLLECTION_NOT_LOADED")
+
+
+@dataclass(frozen=True)
+class Evaluation:
+    service: SearchService
+    manifest: IndexManifest
+    pointer: ActiveIndex
+    identity: Report
+    gold: list[Gold]
+    meta: dict[str, ChunkMetadata]
+
+
+def _assemble(
+    cfg: Settings,
+    storage: LocalStorage,
+    catalog: IndexCatalog,
+    texts: dict[str, str],
+    cases: list[ev.Question],
+    summary: Report,
+    stack: ExitStack,
+    *,
+    prepare: bool = False,
+    read_only: bool = False,
+) -> Evaluation | None:
+    check(not (prepare and read_only), "EVAL_PROFILE_MISMATCH")
+    mongo = stack.enter_context(create_mongo_client(cfg.mongo))
+    _inventory(mongo, texts, partial_ok=prepare)
+    pointer = catalog.active()
+    check(prepare or pointer is not None, "INDEX_NOT_READY")
+    remote = _remote(cfg, stack, catalog, prepare)
+    store_type = _LoadedStore if read_only else MilvusIndexStore
+    store = store_type(remote, catalog.scope, cfg.milvus.collection)
+    cold = perf_counter()
+    runtime = stack.enter_context(BGERuntime(cfg.retrieval, root=PROJECT_ROOT))
+    worker = DocumentChunker(runtime.budget)
+    for q in cases:
+        runtime.budget.check_query(q.query)
+    embed = runtime.load(EMBEDDER)
+    encoder = BGEEmbedder(runtime)
+    repo = MongoDocumentRepository(mongo, DB, user_id=USER)
+    source = LocalDocumentSource(repo, storage, user_id=USER)
+    index = IndexService(source, worker, encoder, store, catalog, partial(current_recipe, runtime))
+    if prepare:
+        _import(mongo, storage, texts)
+        _inventory(mongo, texts, partial_ok=False)
+        built = index.build()
+        _, manifest = catalog.read(built["build_id"])
+    else:
+        assert pointer is not None
+        _, manifest = catalog.read(pointer.current.build_id, pointer.current)
+        index._verify(manifest)
+    check(
+        embed["weight_sha256"] == manifest.recipe.weight_sha256
+        and embed["config_sha256"] == manifest.recipe.config_sha256,
+        "INDEX_RECIPE_CHANGED",
+    )
+    docs = _map(catalog, manifest, source, texts)
+    meta = {m.chunk_id: m for parts in docs.values() for m in parts}
+    gold = [ev.resolve(q, docs) for q in cases]
+    summary.update(
+        build_id=manifest.target.build_id,
+        documents=len(docs),
+        chunks=len(meta),
+        device=runtime.device,
+        source=manifest.snapshot.fingerprint,
+    )
+    if prepare:
+        if built["outcome"] == "READY":
+            index.activate(manifest.target.build_id)
+        active = catalog.active()
+        check(
+            active is not None and active.current.build_id == manifest.target.build_id,
+            "INDEX_ACTIVE_CHANGED",
+        )
+        summary.update(
+            outcome="PREPARED",
+            build=built["outcome"],
+            dev=8,
+            fixed=20,
+            collection=manifest.collection,
+            sentinel_excluded=True,
+        )
+        return None
+    rerank = runtime.load(RERANKER)
+    service = SearchService(
+        source,
+        worker,
+        encoder,
+        BGEReranker(runtime),
+        store,
+        catalog,
+        settings=cfg.retrieval,
+        recipe=manifest.recipe,
+        reranker_fingerprint=digest([rerank, runtime.device, "sigmoid-v1"]),
+        expected_build=manifest.target.build_id,
+    )
+    identity = _identity(service, manifest, runtime, rerank)
+    summary.update(
+        fingerprint=identity["fingerprint"], ready_ms=round((perf_counter() - cold) * 1000, 3)
+    )
+    assert pointer is not None
+    return Evaluation(service, manifest, pointer, identity, gold, meta)
+
+
+@contextmanager
+def open_readonly(cfg: Settings, *, check_only: bool) -> Iterator[Evaluation]:
+    """只读打开 5B 的固定评测环境。预检可报告匹配阈值，执行必须显式给定。"""
+    from pydantic import SecretStr
+
+    storage = guard(cfg, PROJECT_ROOT)
+    catalog = _catalog(cfg, storage)
+    texts = ev.corpus(PROJECT_ROOT)
+    ev.questions(PROJECT_ROOT, "dev", texts)
+    cases = list(ev.questions(PROJECT_ROOT, "fixed", texts))
+    uri = cfg.mongo.uri.get_secret_value()
+    check("?" not in uri and "#" not in uri, "EVAL_PROFILE_MISMATCH")
+    if not urlsplit(uri).path:
+        uri += "/"
+    mongo = cfg.mongo.model_copy(update={"uri": SecretStr(uri + "?directConnection=true")})
+    with ExitStack() as stack:
+        bundle = _assemble(
+            cfg.model_copy(update={"mongo": mongo}),
+            storage,
+            catalog,
+            texts,
+            cases,
+            {},
+            stack,
+            read_only=True,
+        )
+        assert bundle is not None
+        record = read_report(_file(catalog, "dev-" + digest(bundle.identity)))
+        minimum = cfg.retrieval.min_score
+        if minimum is None and check_only:
+            minimum = record.get("min_score")
+        calibration = validated(record, bundle.identity, minimum)
+        bundle.service.calibration = calibration
+        if cfg.retrieval.min_score is None:
+            bundle.service.settings = cfg.retrieval.model_copy(
+                update={"min_score": calibration.min_score}
+            )
+        _stable(bundle.service, bundle.manifest)
+        yield bundle
+        check(catalog.active() == bundle.pointer, "EVAL_DRIFT")
+
+
 def _execute(args: argparse.Namespace, summary: Report) -> None:
     mode = args.mode
     if mode == "agent":
@@ -556,82 +726,11 @@ def _execute(args: argparse.Namespace, summary: Report) -> None:
     if mode == "calibrate":
         check(cfg.retrieval.min_score is None, "EVAL_CLEAR_THRESHOLD")
     with ExitStack() as stack:
-        mongo = stack.enter_context(create_mongo_client(cfg.mongo))
-        _inventory(mongo, texts, partial_ok=prepare)
-        pointer = catalog.active()
-        check(prepare or pointer is not None, "INDEX_NOT_READY")
-        remote = _remote(cfg, stack, catalog, prepare)
-        store = MilvusIndexStore(remote, catalog.scope, cfg.milvus.collection)
-        cold = perf_counter()
-        runtime = stack.enter_context(BGERuntime(cfg.retrieval, root=PROJECT_ROOT))
-        worker = DocumentChunker(runtime.budget)
-        for q in cases:
-            runtime.budget.check_query(q.query)
-        embed = runtime.load(EMBEDDER)
-        encoder = BGEEmbedder(runtime)
-        repo = MongoDocumentRepository(mongo, DB, user_id=USER)
-        source = LocalDocumentSource(repo, storage, user_id=USER)
-        index = IndexService(
-            source, worker, encoder, store, catalog, partial(current_recipe, runtime)
-        )
-        if prepare:
-            _import(mongo, storage, texts)
-            _inventory(mongo, texts, partial_ok=False)
-            built = index.build()
-            _, manifest = catalog.read(built["build_id"])
-        else:
-            assert pointer is not None
-            _, manifest = catalog.read(pointer.current.build_id, pointer.current)
-            index._verify(manifest)
-        check(
-            embed["weight_sha256"] == manifest.recipe.weight_sha256
-            and embed["config_sha256"] == manifest.recipe.config_sha256,
-            "INDEX_RECIPE_CHANGED",
-        )
-        docs = _map(catalog, manifest, source, texts)
-        meta = {m.chunk_id: m for parts in docs.values() for m in parts}
-        gold = [ev.resolve(q, docs) for q in cases]
-        summary.update(
-            build_id=manifest.target.build_id,
-            documents=len(docs),
-            chunks=len(meta),
-            device=runtime.device,
-            source=manifest.snapshot.fingerprint,
-        )
-        if prepare:
-            if built["outcome"] == "READY":
-                index.activate(manifest.target.build_id)
-            active = catalog.active()
-            check(
-                active is not None and active.current.build_id == manifest.target.build_id,
-                "INDEX_ACTIVE_CHANGED",
-            )
-            summary.update(
-                outcome="PREPARED",
-                build=built["outcome"],
-                dev=8,
-                fixed=20,
-                collection=manifest.collection,
-                sentinel_excluded=True,
-            )
+        bundle = _assemble(cfg, storage, catalog, texts, cases, summary, stack, prepare=prepare)
+        if bundle is None:
             return
-        rerank = runtime.load(RERANKER)
-        service = SearchService(
-            source,
-            worker,
-            encoder,
-            BGEReranker(runtime),
-            store,
-            catalog,
-            settings=cfg.retrieval,
-            recipe=manifest.recipe,
-            reranker_fingerprint=digest([rerank, runtime.device, "sigmoid-v1"]),
-            expected_build=manifest.target.build_id,
-        )
-        identity = _identity(service, manifest, runtime, rerank)
-        summary.update(
-            fingerprint=identity["fingerprint"], ready_ms=round((perf_counter() - cold) * 1000, 3)
-        )
+        service, manifest, pointer = bundle.service, bundle.manifest, bundle.pointer
+        identity, gold, meta = bundle.identity, bundle.gold, bundle.meta
         if mode in {"retrieval", "calibrate"}:
             _score(service, manifest, identity, gold, meta, mode == "calibrate", summary)
         else:

@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi==0.165.1",
+    "uvicorn==0.57.0",
     "flagembedding==1.4.2",
     "httpx==0.29.0",
     "langchain==1.5.2",
