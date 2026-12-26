@@ -80,8 +80,13 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
 
     storage = business_storage(cfg)
     catalog = IndexCatalog(storage, index_scope(cfg, storage))
-    report = _calibration(catalog)
-    with open_search_service(cfg, catalog, database="default", calibration=report) as service:
+    pointer = catalog.active()
+    if pointer is None:
+        raise RetrievalError("尚未发布索引", code="INDEX_NOT_READY")
+    report = _calibration(catalog, pointer=pointer)
+    with open_search_service(
+        cfg, catalog, database="default", calibration=report, pointer=pointer
+    ) as service:
         return asyncio.run(_ask(args, cfg, service))
 
 
@@ -113,6 +118,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "REMOTE_CONTEXT_DENIED",
         "UNCALIBRATED",
         "CALIBRATION_MISMATCH",
+        "CALIBRATION_RELEASE_INVALID",
+        "INDEX_ACTIVE_CHANGED",
+        "INDEX_CATALOG_INVALID",
         "INDEX_PROFILE_MISMATCH",
         "INDEX_NOT_READY",
     }:

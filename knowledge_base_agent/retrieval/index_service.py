@@ -21,9 +21,11 @@ from knowledge_base_agent.retrieval.models import (
     DocumentIndex,
     IndexManifest,
     IndexRecipe,
+    IndexReference,
     PhysicalIndex,
 )
 from knowledge_base_agent.retrieval.protocol import DocumentSource, IndexEncoder, IndexStore
+from knowledge_base_agent.retrieval.release import read_release
 from knowledge_base_agent.retrieval.token_budget import TokenBudget
 
 Report = dict[str, Any]
@@ -39,6 +41,19 @@ class ConfirmedBuild:
     chunks: int
     verify_inventory: Callable[[CorpusSnapshot], None]
     prepare_encoder: Callable[[IndexRecipe], None]
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseApproval:
+    """仅用于业务入口。回滚目标由锁内读取的 previous 决定。"""
+
+    generation: str | None
+    build_id: str
+    calibration_id: str | None
+    excluded: int
+    minimum: float | None
+    verify_inventory: Callable[[CorpusSnapshot], None]
+    reranker: Callable[[], str]
 
 
 def _require(ok: bool, code: str) -> None:
@@ -75,6 +90,12 @@ def _report(outcome: str, m: IndexManifest) -> Report:
         "source": m.snapshot.fingerprint,
         "error_code": None,
     }
+
+
+class ExcludedMismatch(RetrievalError):
+    def __init__(self, count: int):
+        super().__init__("请确认排除的新增文档数", code="INDEX_EXCLUDED_MISMATCH")
+        self.count = count
 
 
 class IndexService:
@@ -278,6 +299,74 @@ class IndexService:
                     self.catalog.progress(target, "FAILED")
                 raise
             return _report("READY", manifest)
+
+    def publish(self, approval: ReleaseApproval, *, rollback: bool = False) -> Report:
+        """复验两侧绑定。重复激活不滚动 previous，过期回滚不能反向切换。"""
+        with self.catalog.writer():
+            old = self.catalog.active()
+            _require(old is None or old.schema_version == 2, "INDEX_MIGRATION_REQUIRED")
+            generation = old.generation if old else None
+            same = False
+            if rollback:
+                if not old or not old.previous:
+                    raise RetrievalError("没有前一成功版本", code="INDEX_NO_PREVIOUS")
+                _require(generation == approval.generation, "INDEX_STALE_BASE")
+                _require(
+                    old.previous.build_id == approval.build_id and approval.calibration_id is None,
+                    "INDEX_PREVIOUS_MISMATCH",
+                )
+                ref, m = self.catalog.read(approval.build_id, old.previous)
+                cid = old.previous_calibration_id
+            else:
+                cid = approval.calibration_id
+                same = bool(old and old.current.build_id == approval.build_id)
+                if same:
+                    _require(
+                        old is not None and cid == old.current_calibration_id,
+                        "CALIBRATION_MISMATCH",
+                    )
+                else:
+                    _require(generation == approval.generation, "INDEX_STALE_BASE")
+                ref, m = self.catalog.read(approval.build_id, old.current if old and same else None)
+                _require(same or m.base_generation == generation, "INDEX_STALE_BASE")
+            if cid is None:
+                raise RetrievalError("缺少校准包确认", code="CALIBRATION_MISMATCH")
+            self._check_calibration(ref, cid, approval)
+            extra = self._verify(m, allow_extra=rollback)
+            if len(extra) != approval.excluded:
+                raise ExcludedMismatch(len(extra))
+            self._check_calibration(ref, cid, approval)
+            current = self._snapshot()
+            expected = {e.document_id: e for e in current.entries}
+            for e in m.snapshot.entries:
+                _require(expected.pop(e.document_id, None) == e, "SOURCE_STALE")
+            _require(sorted(expected) == extra, "SOURCE_STALE")
+            approval.verify_inventory(current)
+            self.catalog._held()
+            _require(self.catalog.active() == old, "INDEX_STALE_BASE")
+            if same and old:
+                pointer = old
+                outcome = "ALREADY_ACTIVE"
+            else:
+                pointer = self.catalog.switch(old, ref, calibration_id=cid)
+                outcome = "ROLLED_BACK" if rollback else "ACTIVE"
+            return {
+                **_report(outcome, m),
+                "generation": pointer.generation,
+                "current": pointer.current.build_id,
+                "calibration_id": cid,
+                "previous": pointer.previous.build_id if pointer.previous else None,
+                "previous_calibration_id": pointer.previous_calibration_id,
+                "min_score": approval.minimum,
+                "excluded_documents": len(extra),
+                "remote_verified": True,
+                "schema_version": 2,
+            }
+
+    def _check_calibration(self, ref: IndexReference, cid: str, approval: ReleaseApproval) -> None:
+        report = read_release(self.catalog, ref, cid)
+        _require(report.agent().min_score == approval.minimum, "CALIBRATION_MISMATCH")
+        _require(report.reranker_fingerprint == approval.reranker(), "INDEX_RECIPE_CHANGED")
 
     def activate(self, build_id: str) -> Report:
         with self.catalog.writer():

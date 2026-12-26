@@ -49,9 +49,10 @@ def _arguments(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--profile", choices=("business",), required=True)
     parser.add_argument("--build-id", required=True)
     modes = parser.add_mutually_exclusive_group(required=True)
-    for action in ("inventory", "locate", "check", "diagnose", "calibrate"):
+    for action in ("inventory", "locate", "check", "diagnose", "calibrate", "verify-active"):
         modes.add_argument("--" + action, dest="mode", action="store_const", const=action)
     parser.add_argument("--confirm-business", action="store_true", help="仅确认写本地候选校准包")
+    parser.add_argument("--calibration-id", help="仅活动版本复测使用，指定预期校准 ID")
     parser.add_argument("--questions", help="私有目录下的草稿或已冻结 JSON 文件名")
     parser.add_argument("--output", help="inventory / locate 必填，diagnose 可选，禁止覆盖")
     raw = list(sys.argv[1:] if argv is None else argv)
@@ -62,6 +63,11 @@ def _arguments(argv: Sequence[str] | None) -> argparse.Namespace:
         or not re.fullmatch(r"[0-9a-f]{32}", args.build_id)
         or (args.mode != "inventory") != (args.questions is not None)
         or (args.mode == "calibrate") != args.confirm_business
+        or (args.mode == "verify-active") != (args.calibration_id is not None)
+        or (
+            args.calibration_id is not None
+            and not re.fullmatch("[0-9a-f]{64}", args.calibration_id)
+        )
         or (
             args.mode != "diagnose"
             and (args.mode in {"inventory", "locate"}) != (args.output is not None)
@@ -205,9 +211,80 @@ def _diagnose(
         }
 
 
+def _verify_active(cfg: Settings, args: argparse.Namespace, catalog: IndexCatalog) -> Report:
+    """只读正式检索复测，禁止用候选路径、服务端 LLM 或临时阈值代替。"""
+    from knowledge_base_agent.bootstrap.retrieval_agent import open_search_service
+    from knowledge_base_agent.retrieval.evaluation import coverage, keys
+
+    pointer = catalog.active()
+    if (
+        pointer is None
+        or pointer.schema_version != 2
+        or pointer.current.build_id != args.build_id
+        or pointer.current_calibration_id != args.calibration_id
+    ):
+        raise RetrievalError("活动发布不匹配", code="INDEX_ACTIVE_CHANGED")
+    ref, m = catalog.read(args.build_id, pointer.current)
+    path = _path(catalog, ref.build_id, args.questions)
+    raw = _read(path)
+    data = bc.parse_questions(raw, draft=False)
+    if not isinstance(data, bc.FrozenSet):
+        raise bc.QuestionError("QUESTIONS_INVALID")
+    package = release.read_release(
+        catalog, ref, args.calibration_id, questions_sha256=data.questions_sha256
+    )
+    if cfg.retrieval.min_score != package.agent().min_score:
+        raise RetrievalError("阈值不匹配", code="CALIBRATION_MISMATCH")
+    pos = neg = 0
+    with open_search_service(
+        cfg,
+        catalog,
+        database=index_database("business"),
+        calibration=package.agent(),
+        pointer=pointer,
+    ) as service:
+        candidate = bc.Candidate(ref, m, catalog, service.source)
+        candidate.inventory()
+        prepared = bc.prepare(data, candidate, service.chunker.budget)
+        if len(package.replay) != len(data.questions):
+            raise bc.QuestionError("CALIBRATION_REPLAY_MISMATCH")
+        for n, (q, groups, expected) in enumerate(
+            zip(data.questions, prepared.groups, package.replay, strict=True), 1
+        ):
+            result = service.search(q.query)
+            ids = keys(result.hits)
+            if (
+                result.build_id != ref.build_id
+                or ids != expected
+                or (coverage(groups, ids) != len(groups) if groups else bool(ids))
+            ):
+                raise bc.QuestionError("CALIBRATION_REPLAY_MISMATCH", n)
+            if groups:
+                pos += 1
+            else:
+                neg += 1
+        candidate.inventory()
+        service._pin()
+    if catalog.active() != pointer or _read(_path(catalog, ref.build_id, args.questions)) != raw:
+        raise RetrievalError("复测期间版本变化", code="INDEX_ACTIVE_CHANGED")
+    return {
+        "build_id": ref.build_id,
+        "generation": pointer.generation,
+        "calibration_id": args.calibration_id,
+        "min_score": package.agent().min_score,
+        "questions_sha256": data.questions_sha256,
+        "positives_passed": pos,
+        "negatives_passed": neg,
+        "documents": m.documents,
+        "chunks": m.chunks,
+    }
+
+
 def _run(cfg: Settings, args: argparse.Namespace) -> Report:
     storage = business_storage(cfg)
     catalog = IndexCatalog(storage, index_scope(cfg, storage))
+    if args.mode == "verify-active":
+        return _verify_active(cfg, args, catalog)
     with catalog.writer() if args.mode == "calibrate" else nullcontext():
         return _execute(cfg, args, catalog)
 

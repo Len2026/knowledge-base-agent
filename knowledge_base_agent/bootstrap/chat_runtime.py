@@ -45,6 +45,7 @@ _UNAVAILABLE = {
     "INVALID_LLM_CONFIG",
     "UNCALIBRATED",
     "CALIBRATION_MISMATCH",
+    "CALIBRATION_RELEASE_INVALID",
     "INDEX_NOT_READY",
     "INDEX_ACTIVE_CHANGED",
     "INDEX_SCOPE_MISMATCH",
@@ -105,15 +106,21 @@ def _search(
     if cfg.retrieval.min_score is None:
         raise RetrievalError("尚未校准", code="UNCALIBRATED")
     catalog = IndexCatalog(storage, index_scope(cfg, storage))
-    if catalog.active() is None:
+    pointer = catalog.active()
+    if pointer is None:
         raise RetrievalError("尚未发布索引", code="INDEX_NOT_READY")
-    report = read_calibration(catalog)
+    report = read_calibration(catalog, pointer=pointer)
     from pymilvus.exceptions import MilvusException
 
     try:
         return stack.enter_context(
             open_search_service(
-                cfg, catalog, database="default", calibration=report, mongo_client=client
+                cfg,
+                catalog,
+                database="default",
+                calibration=report,
+                mongo_client=client,
+                pointer=pointer,
             )
         )
     except MilvusException:
@@ -121,9 +128,8 @@ def _search(
 
 
 def _verify(cfg: Settings, service: SearchService) -> None:
+    # 正式装配的检索服务在 _pin 内核验完整代次及其校准档。
     _preflight(cfg, service)
-    if read_calibration(service.catalog) != service.calibration:
-        raise RetrievalError("校准档已变化，请重新装配", code="CALIBRATION_MISMATCH")
 
 
 class ChatRuntime:

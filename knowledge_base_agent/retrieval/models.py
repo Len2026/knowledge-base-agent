@@ -192,14 +192,29 @@ class IndexReference(_FrozenModel):
 
 
 class ActiveIndex(_FrozenModel):
-    schema_version: VersionOne = 1
+    """V1 保持原始字节格式。V2 的两个索引引用各自绑定一个校准包。"""
+
+    schema_version: int = Field(default=1, strict=True, ge=1, le=2)
     scope: IndexScope
     generation: BuildId
     current: IndexReference
     previous: IndexReference | None = None
+    current_calibration_id: SHA256 | None = Field(default=None, exclude_if=lambda v: v is None)
+    previous_calibration_id: SHA256 | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode="after")
     def _distinct(self) -> Self:
+        if (self.current_calibration_id is not None) != (self.schema_version == 2):
+            raise ValueError("校准包与指针版本不匹配")
+        if (self.previous_calibration_id is not None) != (
+            self.schema_version == 2 and self.previous is not None
+        ):
+            raise ValueError("前版索引与校准包必须成对")
+        if (
+            self.previous_calibration_id
+            and self.previous_calibration_id == self.current_calibration_id
+        ):
+            raise ValueError("不同构建不能共用校准包")
         if self.previous and self.previous.build_id == self.current.build_id:
             raise ValueError("活动版本和前一版本重复")
         return self

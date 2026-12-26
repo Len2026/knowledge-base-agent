@@ -227,11 +227,27 @@ class IndexCatalog:
         )
         return ref, manifest
 
-    def switch(self, old: ActiveIndex | None, ref: IndexReference) -> None:
+    def switch(
+        self, old: ActiveIndex | None, ref: IndexReference, *, calibration_id: str | None = None
+    ) -> ActiveIndex:
         self._held()
         self.read(ref.build_id, ref)
         _require(self.active() == old, "INDEX_STALE_BASE")
+        version = 2 if calibration_id is not None else 1
+        _require(old is None or old.schema_version == version, "INDEX_MIGRATION_REQUIRED")
+        if calibration_id is not None:
+            # 延迟导入以保持发布包读取器和底层目录的依赖单向初始化。
+            from knowledge_base_agent.retrieval.release import read_release
+
+            read_release(self, ref, calibration_id)
+            if old and old.current_calibration_id:
+                read_release(self, old.current, old.current_calibration_id)
+            self._held()
+            _require(self.active() == old, "INDEX_STALE_BASE")
         pointer = ActiveIndex(
+            schema_version=version,
+            current_calibration_id=calibration_id,
+            previous_calibration_id=old.current_calibration_id if old else None,
             scope=self.scope,
             generation=uuid4().hex,
             current=ref,
@@ -246,9 +262,11 @@ class IndexCatalog:
             except Exception:
                 raise RetrievalError("请重新核对活动版本", code="INDEX_PUBLISH_UNKNOWN") from None
             if actual == pointer:
-                return
+                return pointer
             code = "INDEX_PUBLISH_FAILED" if actual == old else "INDEX_PUBLISH_UNKNOWN"
             raise RetrievalError("指针切换未确认", code=code) from None
+
+        return pointer
 
     def status(self) -> dict[str, Any]:
         pointer = self.active()

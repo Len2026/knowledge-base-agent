@@ -10,7 +10,8 @@ from knowledge_base_agent.config.settings import PROJECT_ROOT, Settings
 from knowledge_base_agent.core.exceptions import RetrievalError
 from knowledge_base_agent.documents.storage import LocalStorage
 from knowledge_base_agent.retrieval.index_catalog import IndexCatalog
-from knowledge_base_agent.retrieval.models import IndexScope, SearchCalibration
+from knowledge_base_agent.retrieval.models import ActiveIndex, IndexScope, SearchCalibration
+from knowledge_base_agent.retrieval.release import read_release
 from knowledge_base_agent.retrieval.token_budget import digest
 
 ACCEPT_DB = "knowledge_base_agent_stage5b_accept"
@@ -99,8 +100,28 @@ def index_scope(settings: Settings, storage: LocalStorage) -> IndexScope:
     )
 
 
-def read_calibration(catalog: IndexCatalog) -> SearchCalibration:
-    """只读取 5B.8 通过复核后在当前用户目录发布的最小校准记录。"""
+def read_calibration(
+    catalog: IndexCatalog, *, pointer: ActiveIndex | None = None
+) -> SearchCalibration:
+    """校准和索引共享同一个快照。V2 缺件、损坏或换代时不允许退回全局文件。"""
+    active = catalog.active()
+    if pointer is not None and active != pointer:
+        raise RetrievalError("活动版本已变化", code="INDEX_ACTIVE_CHANGED")
+    if active is None:
+        raise RetrievalError("尚未发布索引", code="INDEX_NOT_READY")
+    if active.schema_version == 2:
+        cid = active.current_calibration_id
+        if not cid:
+            raise RetrievalError("缺少校准包", code="CALIBRATION_MISMATCH")
+        item = read_release(catalog, active.current, cid).agent()
+    else:
+        item = _legacy_calibration(catalog)
+    if catalog.active() != active:
+        raise RetrievalError("活动版本已变化", code="INDEX_ACTIVE_CHANGED")
+    return item
+
+
+def _legacy_calibration(catalog: IndexCatalog) -> SearchCalibration:
     path = catalog.storage.resolve_path(f"{catalog.base}/reports/agent-calibration.json")
     try:
         with path.open("rb") as stream:

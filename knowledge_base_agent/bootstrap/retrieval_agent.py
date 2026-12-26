@@ -4,13 +4,16 @@ import asyncio
 from collections.abc import AsyncIterator, Iterator
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 from copy import copy
+from threading import Event
 from typing import Any
 
+from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.tracers.context import _tracing_v2_is_enabled
 from pymongo import MongoClient
 
 from knowledge_base_agent.agent.citations import RetrievalPolicy
 from knowledge_base_agent.agent.knowledge_agent import KnowledgeAgent
+from knowledge_base_agent.bootstrap.knowledge_profile import read_calibration
 from knowledge_base_agent.config.settings import PROJECT_ROOT, Settings
 from knowledge_base_agent.core.exceptions import AgentError, RetrievalError
 from knowledge_base_agent.documents.repository import MongoDocumentRepository, create_mongo_client
@@ -23,7 +26,7 @@ from knowledge_base_agent.retrieval.config import EMBEDDER, RERANKER
 from knowledge_base_agent.retrieval.document_source import LocalDocumentSource
 from knowledge_base_agent.retrieval.index_catalog import IndexCatalog
 from knowledge_base_agent.retrieval.index_service import current_recipe
-from knowledge_base_agent.retrieval.models import SearchCalibration
+from knowledge_base_agent.retrieval.models import ActiveIndex, IndexManifest, SearchCalibration
 from knowledge_base_agent.retrieval.runtime import SearchRuntime
 from knowledge_base_agent.retrieval.search_service import SearchService
 from knowledge_base_agent.retrieval.token_budget import digest
@@ -38,6 +41,37 @@ def require_consent(allowed: bool) -> None:
         raise AgentError("未允许向模型提供问题与资料摘录", code="REMOTE_CONTEXT_DENIED")
 
 
+class _BoundSearch(SearchService):
+    """浅拷贝与原实例共享失效标记，A→B→A 也必须重启。"""
+
+    pointer: ActiveIndex
+    changed: Event
+
+    def _pin(self) -> IndexManifest:
+        try:
+            if self.changed.is_set() or self.catalog.active() != self.pointer:
+                raise RetrievalError("活动版本已变化", code="INDEX_ACTIVE_CHANGED")
+            manifest = super()._pin()
+            if read_calibration(self.catalog, pointer=self.pointer) != self.calibration:
+                raise RetrievalError("校准档已变化", code="CALIBRATION_MISMATCH")
+            return manifest
+        except RetrievalError as exc:
+            if exc.code == "INDEX_ACTIVE_CHANGED":
+                self.changed.set()
+            raise
+
+
+class _GuardedClient(LLMClient):
+    """两次异步模型调用都在发送前复核绑定，防止工具执行期间切换。"""
+
+    service: _BoundSearch
+
+    async def ainvoke(self, messages: list[BaseMessage]) -> AIMessage:
+        check_tracing()
+        await asyncio.to_thread(self.service._pin)
+        return await super().ainvoke(messages)
+
+
 @contextmanager
 def open_search_service(
     cfg: Settings,
@@ -45,6 +79,7 @@ def open_search_service(
     *,
     database: str,
     calibration: SearchCalibration,
+    pointer: ActiveIndex | None = None,
     mongo_client: MongoClient[dict[str, Any]] | None = None,
 ) -> Iterator[SearchService]:
     """复用 5B.6 的模型指纹与回查链路。仅在同步入口启动、释放重资源。"""
@@ -54,8 +89,12 @@ def open_search_service(
     if sha(user) != catalog.scope.user_key or not user.strip():
         raise RetrievalError("固定用户不匹配", code="INDEX_SCOPE_MISMATCH")
     active = catalog.active()
+    if pointer is not None and active != pointer:
+        raise RetrievalError("活动版本已变化", code="INDEX_ACTIVE_CHANGED")
     if active is None:
         raise RetrievalError("无活动版本", code="INDEX_NOT_READY")
+    if read_calibration(catalog, pointer=active) != calibration:
+        raise RetrievalError("校准绑定不同", code="CALIBRATION_MISMATCH")
     with ExitStack() as stack:
         runtime = stack.enter_context(BGERuntime(cfg.retrieval, root=PROJECT_ROOT))
         chunker = DocumentChunker(runtime.budget)
@@ -75,7 +114,7 @@ def open_search_service(
         source = LocalDocumentSource(repo, catalog.storage, user_id=user)
         milvus = connect(cfg.milvus, database=database)
         stack.callback(milvus.close)
-        yield SearchService(
+        service = _BoundSearch(
             source,
             chunker,
             BGEEmbedder(runtime),
@@ -88,6 +127,10 @@ def open_search_service(
             calibration=calibration,
             expected_build=active.current.build_id,
         )
+        service.pointer = active
+        service.changed = Event()
+        _preflight(cfg, service)
+        yield service
 
 
 def _preflight(settings: Settings, service: SearchService) -> str:
@@ -136,8 +179,15 @@ async def retrieval_agent(
         registry = ToolRegistry()
         registry.register(create_knowledge_search(worker, user_id=user, build_id=build))
         model = raw.bind_tools(registry.list_tools(), tool_choice="auto")
+        client: LLMClient
+        if isinstance(pinned, _BoundSearch):
+            guarded = _GuardedClient(model)
+            guarded.service = pinned
+            client = guarded
+        else:
+            client = LLMClient(model)
         yield KnowledgeAgent(
-            LLMClient(model),
+            client,
             ToolExecutor(registry),
             retrieval=RetrievalPolicy(user, build, require_search),
         )

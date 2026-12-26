@@ -1,4 +1,4 @@
-"""业务默认只读。显式确认计划可构建 READY 候选，业务激活与回滚仍关闭。"""
+"""业务默认只读。构建、激活和回滚各自要求显式确认。"""
 
 import argparse
 import json
@@ -34,15 +34,18 @@ from knowledge_base_agent.integrations.bge import BGEEmbedder, BGERuntime
 from knowledge_base_agent.integrations.bge.runtime import TokenMismatch
 from knowledge_base_agent.integrations.milvus.store import MilvusIndexStore, connect
 from knowledge_base_agent.retrieval.chunking import DocumentChunker
-from knowledge_base_agent.retrieval.config import EMBEDDER
+from knowledge_base_agent.retrieval.config import EMBEDDER, RERANKER, inspect_model
 from knowledge_base_agent.retrieval.document_source import LocalDocumentSource
 from knowledge_base_agent.retrieval.index_catalog import IndexCatalog
 from knowledge_base_agent.retrieval.index_service import (
     ConfirmedBuild,
+    ExcludedMismatch,
     IndexService,
+    ReleaseApproval,
     current_recipe,
 )
-from knowledge_base_agent.retrieval.models import CorpusSnapshot, IndexRecipe
+from knowledge_base_agent.retrieval.models import ActiveIndex, CorpusSnapshot, IndexRecipe
+from knowledge_base_agent.retrieval.release import read_release
 from knowledge_base_agent.retrieval.token_budget import TokenBudget, digest
 
 Report = dict[str, Any]
@@ -61,7 +64,11 @@ def _arguments(argv: Sequence[str] | None) -> argparse.Namespace:
         modes.add_argument("--" + flag, action="store_true")
     modes.add_argument("--activate", metavar="BUILD_ID")
     parser.add_argument("--force-rebuild", action="store_true")
-    parser.add_argument("--confirm-business", action="store_true", help="仅确认业务候选构建")
+    parser.add_argument("--confirm-business", action="store_true", help="确认本次业务写操作")
+    parser.add_argument("--expect-generation", metavar="GENERATION", help="当前代次，首发填 none")
+    parser.add_argument("--approve-calibration", metavar="SHA256", help="人工复核的完整校准 ID")
+    parser.add_argument("--expect-previous", metavar="BUILD_ID", help="仅回滚指针记录的前版")
+    parser.add_argument("--confirm-excluded", metavar="N", help="仅回滚确认排除的新增文档数")
     parser.add_argument("--expect-plan", metavar="SHA256", help="只读计划的 plan_digest")
     parser.add_argument("--expect-documents", metavar="N", help="已复核的正整数文档数")
     raw = list(sys.argv[1:] if argv is None else argv)
@@ -77,8 +84,41 @@ def _arguments(argv: Sequence[str] | None) -> argparse.Namespace:
         if not re.fullmatch("[1-9][0-9]{0,9}", args.expect_documents):
             parser.error("documents")
         args.expect_documents = int(args.expect_documents)
-    if (args.confirm_business or args.expect_plan or args.expect_documents) and (
-        not args.build or args.profile != "business"
+    if args.expect_generation is not None and not re.fullmatch(
+        "none|[0-9a-f]{32}", args.expect_generation
+    ):
+        parser.error("generation")
+    if args.approve_calibration is not None and not re.fullmatch(
+        "[0-9a-f]{64}", args.approve_calibration
+    ):
+        parser.error("calibration")
+    if args.expect_previous is not None and not re.fullmatch(
+        "none|[0-9a-f]{32}", args.expect_previous
+    ):
+        parser.error("previous")
+    if args.confirm_excluded is not None:
+        if not re.fullmatch("0|[1-9][0-9]{0,9}", args.confirm_excluded):
+            parser.error("excluded")
+        args.confirm_excluded = int(args.confirm_excluded)
+    switching = args.rollback or args.activate is not None
+    planning = args.expect_plan is not None or args.expect_documents is not None
+    reverting = args.expect_previous is not None or args.confirm_excluded is not None
+    if (
+        (args.confirm_business and not (args.build or switching))
+        or (planning and not args.build)
+        or (reverting and not args.rollback)
+        or (args.approve_calibration is not None and not args.activate)
+        or (args.expect_generation is not None and not switching)
+        or (
+            args.profile != "business"
+            and (
+                planning
+                or reverting
+                or args.confirm_business
+                or args.approve_calibration
+                or args.expect_generation
+            )
+        )
     ):
         parser.error("business")
     if args.force_rebuild and not args.build:
@@ -105,6 +145,15 @@ def check_acceptance(settings: Settings) -> None:
 def _authorize(args: argparse.Namespace) -> None:
     """只看命令行，缺少任一确认在读取配置之前拒绝。"""
     if args.profile == "acceptance" or args.plan or args.status:
+        return
+    if (
+        args.explicit_business
+        and args.confirm_business
+        and args.expect_generation
+        and (
+            (args.activate and args.approve_calibration) or (args.rollback and args.expect_previous)
+        )
+    ):
         return
     if not (
         args.build
@@ -243,6 +292,60 @@ def _prepare_encoder(runtime: BGERuntime, recipe: IndexRecipe) -> None:
         raise RetrievalError("加载的编码器与配方不符", code="INDEX_RECIPE_CHANGED")
 
 
+def _local_status(
+    catalog: IndexCatalog, active: ActiveIndex | None, minimum: float | None, report: Report
+) -> None:
+    """仅验证本地文件，不把候选存在或阈值匹配当作远端就绪。"""
+    items: list[Report] = []
+    report.update(
+        schema_version=active.schema_version if active else None,
+        calibration_id=active.current_calibration_id if active else None,
+        previous_calibration_id=active.previous_calibration_id if active else None,
+        releases=items,
+        remote_verified=False,
+    )
+    bound = {}
+    if active and active.current_calibration_id:
+        bound[active.current.build_id] = active.current_calibration_id
+        if active.previous and active.previous_calibration_id:
+            bound[active.previous.build_id] = active.previous_calibration_id
+    for row in report["versions"]:
+        bid = row["build_id"]
+        folder = catalog.storage.resolve_path(f"{catalog.base}/reports/releases/{bid}")
+        ids = (
+            {p.name for p in folder.iterdir() if re.fullmatch("[0-9a-f]{64}", p.name)}
+            if folder.is_dir()
+            else set()
+        )
+        if bid in bound:
+            ids.add(bound[bid])
+        for cid in sorted(ids):
+            summary: Report = {"build_id": bid, "calibration_id": cid, "valid": False}
+            try:
+                ref, _ = catalog.read(bid)
+                package = read_release(catalog, ref, cid)
+                threshold = package.agent().min_score
+                summary.update(
+                    valid=True,
+                    required_min_score=threshold,
+                    threshold_matches=threshold == minimum,
+                    questions_sha256=package.questions_sha256,
+                )
+            except (AppError, OSError):
+                pass
+            items.append(summary)
+    if active and active.previous:
+        catalog.read(active.previous.build_id, active.previous)
+
+
+def _rank_identity(runtime: BGERuntime) -> str:
+    info = runtime.load(RERANKER)
+    disk = inspect_model(runtime.settings.bge_reranker, RERANKER, PROJECT_ROOT)
+    if runtime.device != "cpu" or any(info.get(k) != v for k, v in disk.items()):
+        raise RetrievalError("重排器配方已变", code="INDEX_RECIPE_CHANGED")
+    return digest([info, runtime.device, "sigmoid-v1"])
+
+
 def _run(settings: Settings, args: argparse.Namespace, report: Report) -> None:
     storage = _guard(settings, args)
     scope = index_scope(settings, storage)
@@ -264,14 +367,25 @@ def _run(settings: Settings, args: argparse.Namespace, report: Report) -> None:
         )
     if args.status:
         report.update(catalog.status())
+        if business:
+            _local_status(catalog, active, settings.retrieval.min_score, report)
         if catalog.active() != active:
             raise RetrievalError("状态读取期间活动版本变化", code="INDEX_STALE_BASE")
         return
+    switching = business and (args.rollback or args.activate is not None)
+    if switching:
+        if active and active.schema_version != 2:
+            raise RetrievalError("需先迁移旧版指针", code="INDEX_MIGRATION_REQUIRED")
+        if args.rollback and (not active or not active.previous):
+            raise RetrievalError("没有前版", code="INDEX_NO_PREVIOUS")
+        cfg = settings.retrieval
+        if cfg.min_score is None or (cfg.recall_k, cfg.top_k) != (20, 5):
+            raise RetrievalError("缺少显式阈值或检索配置不匹配", code="CALIBRATION_MISMATCH")
     user = settings.app.default_user_id
     with create_mongo_client(settings.mongo) as client:
         repo = MongoDocumentRepository(client, settings.mongo.database, user_id=user)
         source = LocalDocumentSource(repo, storage, user_id=user)
-        if args.plan or business:
+        if args.plan or (business and args.build):
             preview = _plan(settings, client, repo, storage, source)
             if business:
                 preview = _business_plan(catalog, preview, generation)
@@ -289,7 +403,7 @@ def _run(settings: Settings, args: argparse.Namespace, report: Report) -> None:
         with BGERuntime(settings.retrieval, root=PROJECT_ROOT) as runtime:
             worker = DocumentChunker(runtime.budget)
             plan = None
-            if business:
+            if business and args.build:
                 plan = ConfirmedBuild(
                     generation=generation,
                     source=preview["source"],
@@ -310,7 +424,20 @@ def _run(settings: Settings, args: argparse.Namespace, report: Report) -> None:
                     partial(current_recipe, runtime),
                 )
                 try:
-                    if business:
+                    if switching:
+                        approval = ReleaseApproval(
+                            generation=None
+                            if args.expect_generation == "none"
+                            else args.expect_generation,
+                            build_id=args.expect_previous if args.rollback else args.activate,
+                            calibration_id=args.approve_calibration,
+                            excluded=args.confirm_excluded or 0,
+                            minimum=settings.retrieval.min_score,
+                            verify_inventory=partial(_verify_inventory, settings, client),
+                            reranker=partial(_rank_identity, runtime),
+                        )
+                        result = service.publish(approval, rollback=args.rollback)
+                    elif business:
                         result = service.build(plan=plan)
                     elif args.build:
                         result = service.build(force=args.force_rebuild)
@@ -356,6 +483,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             _run(load_settings(), args, report)
     except KeyboardInterrupt:
         report["error_code"] = "INTERRUPTED"
+    except ExcludedMismatch as exc:
+        report.update(error_code=exc.code, excluded_documents=exc.count)
     except TokenMismatch as exc:
         report.update(error_code=exc.code, token_mismatch_stage=exc.stage)
     except AppError as exc:
@@ -375,6 +504,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 4
     if code in {
         "INDEX_LOCKED",
+        "CALIBRATION_MISMATCH",
+        "CALIBRATION_RELEASE_INVALID",
+        "INDEX_PREVIOUS_MISMATCH",
+        "INDEX_EXCLUDED_MISMATCH",
+        "INDEX_MIGRATION_REQUIRED",
         "INDEX_LOCK_LOST",
         "INDEX_STALE_BASE",
         "SOURCE_STALE",
