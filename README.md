@@ -5,7 +5,7 @@
 一个以个人知识库为核心的 AI Agent 项目，采用 Python、LangChain 和 LangGraph 技术体系，逐步实现大模型对话、工具调用、知识库检索与会话管理能力。
 
 > 当前版本：0.1.0  
-> 阶段 6 已实现本机非流式 API 和 MongoDB 会话持久化。默认只开放会话读写及已完成请求回放，远端问答需单独授权。
+> 阶段 7.1 已支持个人知识库发布、校准和回滚。默认开放本机会话与已完成请求回放，远端问答需单独授权。
 
 ## 项目简介
 
@@ -36,6 +36,7 @@ Knowledge Base Agent 面向个人知识管理与智能问答场景，目标是�
 - [x] 单文件导入、MongoDB 状态管理、指纹去重、失败重试和本地 Manifest V1 产物校验
 - [x] 结构化切片、双模型检索、索引发布与回滚、引用回填和隔离评测
 - [x] 本机 FastAPI、业务会话与消息持久化、幂等回放和挂起轮次恢复
+- [x] 业务档受控构建、私有题集锚点、不可变校准包和原子切版
 - [x] 自动化测试与工程质量检查
 
 ## 技术栈
@@ -254,11 +255,11 @@ uv run --locked --offline python -m scripts.index_documents --profile business -
 
 | 配置 | 可用操作 |
 |---|---|
-| `business` | `index_documents` 只开放只读 `--plan`。`ask_knowledge` 要求业务活动版、独立的 `agent-calibration.json` 和明确外发许可。评测报告不能直接用作该文件 |
+| `business` | 只读查看计划和状态。候选构建、校准、激活和回滚按 7.1 逐步确认，远端问答另行授权 |
 | `acceptance` | `index_documents` 单独演练 build、activate、status、rollback。`search_knowledge --profile acceptance --diagnose` 用于未校准诊断，不提供业务答案 |
 | `eval` | `evaluate_retrieval` 仅使用下列专用范围及 Milvus 数据库 `kba_stage5b_eval`。入口限制为虚拟机 `192.168.10.150` 的 MongoDB 27017 和 Milvus 19530 |
 
-个人资料进入正式检索前应独立校验至少 3 道正例和 2 道负例。当前业务 CLI 未提供校准档发布和索引写入流程。不要混用上述配置或手工替换活动指针。
+各档位使用独立终端窗口。个人库发布流程见下文阶段 7.1。
 
 ### 复现青禾评测
 
@@ -312,7 +313,7 @@ $sid = $session.session_id
 Invoke-RestMethod "$root/$sid/messages" -NoProxy
 ```
 
-只有允许发送问题、选中的历史和检索片段时，才在停止原进程后用 `uv run --locked --offline python -B -m scripts.serve_api --allow-remote-context` 启动。仍需每次 POST 提问时显式提供 JSON 布尔值 `allow_remote_context=true`。关闭外部跟踪。配置 LLM、Milvus、BGE、本用户活动索引、匹配的 `agent-calibration.json` 和 `RETRIEVAL_MIN_SCORE` 后再核对 ready 200。观察到切版时需重启装配，即使已回滚。个人库索引和校准发布仍受 5B 限制，禁止套用评测阈值。
+只有允许发送问题、选中的历史和检索片段时，才在停止原进程后用 `uv run --locked --offline python -B -m scripts.serve_api --allow-remote-context` 启动。仍需每次 POST 提问时显式提供 JSON 布尔值 `allow_remote_context=true`。关闭外部跟踪。配置 LLM、Milvus、BGE、本用户活动索引、匹配的 `agent-calibration.json` 和 `RETRIEVAL_MIN_SCORE` 后再核对 ready 200。观察到切版时需重启装配，即使已回滚。个人库使用阶段 7.1 审批的发布包及其阈值。
 
 ### 8 个 HTTP 接口
 
@@ -380,6 +381,106 @@ try {
 青禾联调使用另一窗口，按 5B 的评测配置设置专用用户、目录、数据库和集合前缀，并设置 `RETRIEVAL_DEVICE=cpu`、`HF_HUB_OFFLINE=1`、`TRANSFORMERS_OFFLINE=1`。`uv run --locked --offline python -B -m scripts.check_chat_api --profile eval --check` 只读检查已有语料、活动版、已加载的 Milvus 集合和校准档。它会加载本地模型，不进行远端推理。若未匹配则停止。
 
 真实模型需另行授权。只在该窗口设置匹配的 `RETRIEVAL_MIN_SCORE`。用 `--agent --provider deepseek --allow-remote-context` 或单独获准的 Qwen 参数替换 `--check` 才会发起远端验收。仅使用合成问题、必要历史与片段。评测资料库只读，会话写入 6 阶段隔离库。按会话 ID 人工核对事实和引用。分别记录预检、模型、人工复核和个人库验收结果。
+
+## 阶段 7.1 · 个人知识库发布与校准
+
+**已有活动版时，日常核查只需查看状态和复测活动版。** 首发或更新资料时才按下列步骤建立候选、冻结题集、校准并审批。命令在仓库根目录的独立 PowerShell 7 窗口分段执行。每一步都要核对结果，失败即停。发布和复测使用本地 BGE 与虚拟机服务，无需远端 LLM 授权。uv 的 `--offline` 只约束依赖解析。
+
+### 1. 只读检查与受控构建
+
+确认业务用户、数据目录、集合前缀和 MongoDB 库。业务索引写入 Milvus 的 `default` 库。禁止混用 acceptance、eval 或阶段 6 会话验收库。使用本机模型，召回 20 片，最多入选 5 片。暂停导入及重试。把测试缓存放在仓库外可写的 E 盘目录。
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$env:HF_HUB_OFFLINE = $env:TRANSFORMERS_OFFLINE = '1'
+$env:RETRIEVAL_DEVICE = 'cpu'
+$business = @('--profile', 'business')
+uv run --locked --offline python -B -m scripts.index_documents @business --status
+uv run --locked --offline python -B -m scripts.index_documents @business --plan
+```
+
+`--status` 只读本地目录，`remote_verified=false` 属于预期。确认未加锁，清点 current、previous、generation 和发布包。计划中 eligible 与 documents 应等于预期文档数，chunks 为正，invalid 及 PENDING、PROCESSING、FAILED 排除数均为零。确认范围和内容后再输入本次计划摘要及文档数。
+
+**构建会写入新集合和本地清单。** 以下命令产生或复用经复验的 READY 候选，活动指针保持不变。业务档禁止强制重建。缺少明确档位或确认时拒绝写入。
+
+```powershell
+$digest = Read-Host 'Reviewed plan_digest'
+$count = Read-Host 'Reviewed document count'
+uv run --locked --offline python -B -m scripts.index_documents @business --build --confirm-business --expect-plan $digest --expect-documents $count
+```
+
+### 2. 冻结私有题集与诊断
+
+```powershell
+$bid = Read-Host 'READY build_id'
+$target = $business + @('--build-id', $bid)
+uv run --locked --offline python -B -m scripts.calibrate_knowledge @target --inventory --output inventory-v1.json
+```
+
+清单和题集只放在 `DATA_DIR/retrieval/<user_key 前 12 位>/private/<build_id>/`，目录须在 Git 仓库外或被 Git 忽略。只传目录内 JSON 文件名。输出不覆盖同名文件，修订时同步更新文件名。不要把清单、题集、报告、真实 ID 或原文提交到 Git。
+
+在此目录写入 UTF-8 的 `draft-v1.json`，包含 `schema_version=1`、`dataset_id`、清单里的 `snapshot_sha256` 和 `questions` 数组。每题有唯一的 `id` 和 `query`。
+
+- 至少 3 道 `kind=positive`。填写 `expected_facts` 字符串数组和 `required_evidence_groups` 二维数组。各组都要命中，组内任一等价锚点命中即可。每个锚点用 `document_id` 和解析后正文中的短引文 `quote`。定位结果绑定正文摘要与从零开始的左闭右开字符区间。重复、跨片或失效引文需核对原文。
+- 至少 2 道 `kind=negative`。确认整个快照都没有答案，填写 `reason`，不附正例锚点。
+
+```powershell
+$frozen = 'frozen-v1.json'
+uv run --locked --offline python -B -m scripts.calibrate_knowledge @target --locate --questions draft-v1.json --output $frozen
+uv run --locked --offline python -B -m scripts.calibrate_knowledge @target --check --questions $frozen
+uv run --locked --offline python -B -m scripts.calibrate_knowledge @target --diagnose --questions $frozen --output trace-v1.json
+```
+
+先看 `recall_covered` 和 `selected_covered`，逐组与 `required_groups` 对照。最高分无法证明证据完整。漏召回时检查资料、切片和锚点。召回完整但入选不足时再查重排、去重、多样性和预算。若有等价原文遗漏，记录依据并重新冻结题集，保留旧版，不删难题。
+
+### 3. 生成不可变校准包
+
+```powershell
+uv run --locked --offline python -B -m scripts.calibrate_knowledge @target --calibrate --questions $frozen --confirm-business
+uv run --locked --offline python -B -m scripts.index_documents @business --status
+```
+
+对 0.00 到 1.00 的 101 个阈值重放完整选择逻辑。所有正例覆盖全部必需组、所有负例入选为空才合格。取最长连续合格区间的中点，半格向上取整，等长时选上界更高的区间。无解时停止，单点解需特别复核。独立重跑通过后，候选包保存在用户检索目录的 `reports/releases/<build_id>/<calibration_id>/`，包含 `report.json` 和 `agent-calibration.json`。逐题核查入选证据、拒答理由、敏感信息和题集摘要。禁止手工替换报告或复用青禾阈值。
+
+### 4. 人工审批和原子激活
+
+**以下操作会切换业务版本。** 停止问答并排空在途请求，暂停导入。操作者在发布和服务进程中手动设置报告要求的 `RETRIEVAL_MIN_SCORE`。脚本不写 `.env`。再次执行 `--status`，核对目标包 valid、threshold_matches 均为 true，构建与题集匹配。只有无活动版的首次发布才能把预期代次填为 `none`。
+
+```powershell
+$generation = Read-Host 'Reviewed generation (none for first activation)'
+$cid = Read-Host 'Approved 64-character calibration_id'
+uv run --locked --offline python -B -m scripts.index_documents @business --activate $bid --confirm-business --expect-generation $generation --approve-calibration $cid
+uv run --locked --offline python -B -m scripts.index_documents @business --status
+```
+
+复核返回的构建、校准 ID 和代次。V2 指针通过一次本地原子替换同时记录当前和前一版的索引与校准包。独立配置和各数据库不参与这次文件替换。同目标同包重复激活返回 `ALREADY_ACTIVE`，不推进代次。V1 沿用原读取方式，已有业务 V1 指针须先单独迁移。V2 包损坏或缺失时阻止问答，禁止回退到旧全局档。
+
+### 5. 复测活动版与重启
+
+用新进程核对当前配置与匹配的冻结文件名。该步骤读取业务库并执行本地检索，不调用 Agent。正式检索须复现入选片段及顺序，核对正负例通过数和代次。通过后才能按原有权限重启服务。即使回滚到原构建，观察到代次变化的旧实例也必须重新装配。
+
+```powershell
+$bid = Read-Host 'Active build_id'
+$cid = Read-Host 'Active calibration_id'
+$frozen = Read-Host 'Matching frozen JSON filename'
+uv run --locked --offline python -B -m scripts.calibrate_knowledge --profile business --build-id $bid --verify-active --calibration-id $cid --questions $frozen
+```
+
+首发实测为 10 篇、415 片，阈值 0.5，合格区间 [0.09, 0.91]。活动版回放正例 6/6、负例 4/4。以上为该快照的校准题回放，独立留出集和真实问答需另行验证。真实问答及外发必须单独授权。
+
+### 6. 回滚与故障处理
+
+首发没有 previous，`INDEX_NO_PREVIOUS` 符合预期。若复测失败，保持问答停用并保留现场。**仅有前版且已批准回滚时**，先停服排空、复核 previous 及其校准包，手动切换到前版阈值，确认会排除的新增文档数。旧文档缺失、变化或重导入均会阻止回滚。
+
+```powershell
+$generation = Read-Host 'Current generation'
+$previous = Read-Host 'Reviewed previous build_id'
+$excluded = Read-Host 'Approved number of new documents to exclude'
+uv run --locked --offline python -B -m scripts.index_documents --profile business --rollback --confirm-business --expect-generation $generation --expect-previous $previous --confirm-excluded $excluded
+```
+
+回滚后再查状态，按前版题集复测并重启。业务文档、会话和历史来源快照保留。旧命令不能反向重放。遇到退出码 4、写结果未知或中断，停止写操作，先查状态、清单与资源归属。禁止盲目重试、强制删锁、清理集合或手改指针。API 返回 `check_request` 时先按原请求 ID 查状态，返回 `check_service` 时先查就绪和配置。
 
 ## LLM 调用验证
 
@@ -503,7 +604,20 @@ uv run pytest -v
 
 默认测试集不调用真实 LLM API，但部分依赖验证测试需要本地配置的 MongoDB 和 Milvus 服务。耗时的模型加载测试默认不执行。
 
-### 阶段 6 验收
+### 阶段 7.1 验收
+
+PowerShell 7 下，先把临时目录与 uv、pytest、Ruff、mypy、Torch 缓存放在仓库外的 E 盘可写目录。Windows 需允许同卷硬链接。专项 8 项包含在 7.1 累计 66 项内，累计数含 7.1a 的 6 项分词回归。集成使用合成资料、临时索引、进程内 ASGI、真实 Agent 图和模拟 SDK 响应。
+
+收尾目标为 **1041 passed、2 deselected、0 skipped**（阶段 6 的 975 + 66）。先确认虚拟机 MongoDB ping 和 Milvus 列集合两项均通过。全量默认排除两项 slow 本地模型测试，未授权的真实问答不在验收内。若有失败或跳过，保留实际计数与原因。
+
+```powershell
+uv run --locked --offline pytest test/test_stage7_personal_integration.py -v -rs --tb=short
+uv run --locked --offline pytest test/test_business_index.py test/test_bge_token_alignment.py test/test_business_diagnostics.py test/test_business_calibration.py test/test_business_release.py test/test_stage7_personal_integration.py -q -rs --tb=short
+uv run --locked --offline pytest test/test_dependencies.py -k 'mongodb_ping or milvus_list_collections' -q -rs --tb=no
+uv run --locked --offline pytest -q -rs --tb=short
+```
+
+### 阶段 6 历史验收基线
 
 在 PowerShell 7 中将 `TEMP`、`TMP`、`TMPDIR` 和工具缓存设到仓库外可写的 E 盘目录。Windows 上 5B 原子报告发布测试需要硬链接权限。离线集成使用进程内 ASGI、真实 Agent 图和合成 SDK 响应。先跑 6.8 专项 16 项、阶段 6 累计 152 项（150 项加 2 项 Uvicorn）和跨阶段集成 60 项，各组有重叠。
 
@@ -519,7 +633,7 @@ uv run --locked --offline mypy --platform win32 .
 git diff --check
 ```
 
-收尾时先启动虚拟机的两个服务并配置连接，连通测试须为 2 passed。默认全量目标为 **975 passed、2 deselected、0 skipped**（823 + 152）。跳过连通测试时需单独记录为未验证。两项 slow 本地模型测试与另行授权的真实问答单列。
+阶段 6 收尾记录为 975 passed、2 deselected（823 + 152）。当前目标见阶段 7.1。
 
 ```powershell
 uv run --locked --offline pytest test/test_dependencies.py -k 'mongodb_ping or milvus_list_collections' -v -rs
@@ -528,7 +642,7 @@ uv run --locked --offline pytest -q -rs --tb=short
 
 ### 阶段 5B 历史验收基线
 
-阶段 5B 收尾时集成 16 项，三阶段联合 44 项，5B 累计 160 项。当时默认回归为 823 passed、2 deselected。以下为历史命令，当前全量目标见阶段 6。慢测会加载真实本地模型，按需单独执行。
+阶段 5B 收尾时集成 16 项，三阶段联合 44 项，5B 累计 160 项。当时默认回归为 823 passed、2 deselected。以下为历史命令，当前全量目标见阶段 7.1。慢测会加载真实本地模型，按需单独执行。
 
 ```powershell
 uv run --locked --offline pytest test/test_stage5b_integration.py -v
@@ -583,14 +697,15 @@ uv pip check
 | 4 | LangGraph 单 Agent 循环 | 已完成 |
 | 5A | 文档导入 | 已完成 |
 | 5B | 知识库检索与来源引用 | 已完成 |
-| 6 | 本机 API 与业务会话 | 已实现，待收尾验收 |
+| 6 | 本机 API 与业务会话 | 已完成 |
+| 7.1 | 个人知识库发布与校准 | 已实现，待审查 |
 
 ## 当前限制
 
 - P0 当前仅支持单次工具调用闭环，尚不支持多工具连续协作。
 - KnowledgeAgent 当前只提供异步执行入口。
 - SQLite Checkpointer 计划在 P1 接入，本阶段不恢复图内执行位置。
-- 单机固定用户。业务库的写入和校准档发布尚未通过 CLI 开放。评测语料的成绩不能外推到个人库。
+- 单机固定用户、单 worker。个人库每次发布均需独立校准和审批。青禾评测结果仅适用于对应数据集。
 - 仅提供回环非流式 API。暂不支持多用户认证、SSE 或多 Agent。
 - 项目处于开发阶段，暂未发布正式 Release。
 
@@ -601,6 +716,7 @@ uv pip check
 - `stage-3-complete`：Tool Calling 与 Tool Registry
 - `stage-4-complete`：LangGraph 单 Agent 循环
 - `stage-5a-complete`：文档导入与 Manifest V1
-- `stage-5b-complete` 对应检索与来源引用。阶段 6 标签待全量回归和真实验收复核后决定。
+- `stage-5b-complete` 对应检索与来源引用。
+- `stage-6-complete` 对应会话持久化与本机 API，提交 `bfd4801`。
 
 阶段标签用于记录开发里程碑，不代表独立的软件发行版本。

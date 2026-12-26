@@ -5,7 +5,7 @@ English | [简体中文](README.md)
 A personal knowledge-base-centered AI agent project built with Python, LangChain, and LangGraph. It is being developed incrementally to support LLM conversations, tool calling, knowledge retrieval, and session management.
 
 > Current version: 0.1.0  
-> Stage 6 adds a local non-streaming API and persistent MongoDB sessions. Session operations and completed-request replay are available by default. Remote inference requires explicit consent.
+> Stage 7.1 adds personal index publication, calibration and rollback. Local sessions and replay remain available by default. Live inference requires explicit approval.
 
 ## Overview
 
@@ -36,6 +36,7 @@ The project follows an incremental development approach, starting with applicati
 - [x] Single-file ingestion, MongoDB state tracking, deduplication, retries and local Manifest V1 validation
 - [x] Structured chunking, retrieval, reranking, versioned publication, citations and isolated evaluation
 - [x] Local FastAPI, persistent sessions and messages, idempotent replay and interrupted-turn recovery
+- [x] Controlled business builds, private evidence anchors, immutable calibration packages and atomic switching
 - [x] Automated testing and code quality checks
 
 ## Technology Stack
@@ -254,11 +255,11 @@ uv run --locked --offline python -m scripts.index_documents --profile business -
 
 | Profile | Supported operations |
 |---|---|
-| `business` | `index_documents` allows only read-only `--plan`. `ask_knowledge` needs an active business build, a separate `agent-calibration.json` and explicit consent. Evaluation reports cannot serve as that file |
+| `business` | Read the plan and status. Explicit approvals enable candidate builds, calibration, activation and rollback under Stage 7.1. Remote questions require separate consent |
 | `acceptance` | Rehearse build, activation, status and rollback with `index_documents`. Use `search_knowledge --profile acceptance --diagnose` for uncalibrated diagnostics only |
 | `eval` | `evaluate_retrieval` requires the dedicated settings below and Milvus database `kba_stage5b_eval`. The guard expects MongoDB port 27017 and Milvus port 19530 on VM `192.168.10.150` |
 
-Validate personal data separately on at least three positive and two negative examples. The business CLI does not publish calibration records or write indexes. Keep profiles separate and never edit an active pointer manually.
+Keep each profile in a separate shell. For the business workflow, see Stage 7.1 below.
 
 ### Reproduce the Qinghe evaluation
 
@@ -312,7 +313,7 @@ $sid = $session.session_id
 Invoke-RestMethod "$root/$sid/messages" -NoProxy
 ```
 
-Only after approving disclosure of questions, selected history and evidence, stop the original process and start `uv run --locked --offline python -B -m scripts.serve_api --allow-remote-context`. Each message POST also requires the JSON boolean `allow_remote_context=true`. Disable external tracing. Check for ready 200 after configuring the LLM, Milvus, BGE, the user's active index, a matching `agent-calibration.json` and `RETRIEVAL_MIN_SCORE`. Restart after an observed index change, even after rollback. Stage 5B restrictions on business index and calibration publication still apply. Never reuse the evaluation threshold for personal data.
+Only after approving disclosure of questions, selected history and evidence, stop the original process and start `uv run --locked --offline python -B -m scripts.serve_api --allow-remote-context`. Each message POST also requires the JSON boolean `allow_remote_context=true`. Disable external tracing. Check for ready 200 after configuring the LLM, Milvus, BGE, the user's active index, a matching `agent-calibration.json` and `RETRIEVAL_MIN_SCORE`. Restart after an observed index change, even after rollback. Use the approved Stage 7.1 package and its threshold for the personal database.
 
 ### Eight HTTP operations
 
@@ -380,6 +381,106 @@ try {
 Use a fresh window with the Stage 5B Qinghe user, directory, database and collection prefix. Set `RETRIEVAL_DEVICE=cpu`, `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1`. Run `uv run --locked --offline python -B -m scripts.check_chat_api --profile eval --check` to verify the existing corpus, active build, loaded Milvus collection and calibration record. This read-only check loads local models without remote inference. Stop on any mismatch.
 
 Live models require separate authorization. Set the matching `RETRIEVAL_MIN_SCORE` only in that window. Replace `--check` with `--agent --provider deepseek --allow-remote-context` or the separately approved Qwen equivalent for a live run. Only synthetic questions, necessary history and excerpts are used. The evaluation corpus remains read-only and sessions go to the Stage 6 acceptance database. Review facts and citations by session ID. Record preflight, model, manual review and personal-data results separately.
+
+## Stage 7.1 · Publishing and calibrating a personal knowledge base
+
+**For an existing release, check status and replay its frozen questions in step 5.** Use the whole procedure for an initial release or a corpus update. Run each block separately from the repository root in a fresh PowerShell 7 window. Inspect each result and stop on failure. Publication and replay use local BGE models and the VM services. They require no remote LLM calls. The uv `--offline` flag applies to dependency resolution.
+
+### 1. Inspect the plan and build a candidate
+
+Check the business user, data directory, collection prefix and MongoDB database. Business collections belong to the `default` Milvus database. Keep acceptance, eval and Stage 6 session acceptance resources separate. Use local models, recall 20 candidates and select up to five passages. Pause imports and retries. Put test caches on a writable E-drive path outside the repository.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$env:HF_HUB_OFFLINE = $env:TRANSFORMERS_OFFLINE = '1'
+$env:RETRIEVAL_DEVICE = 'cpu'
+$business = @('--profile', 'business')
+uv run --locked --offline python -B -m scripts.index_documents @business --status
+uv run --locked --offline python -B -m scripts.index_documents @business --plan
+```
+
+`--status` reads local metadata, so expect `remote_verified=false`. Check the writer lock, current, previous, generation and packages. The plan must have the expected document count in both eligible and documents, a positive chunk count, zero invalid records and zero PENDING, PROCESSING or FAILED exclusions. Review the scope and inventory before entering this plan's digest and count.
+
+**Building writes a new collection and local metadata.** This command creates a READY candidate or reuses a verified one. The active pointer stays unchanged. The business profile rejects forced rebuilds and writes without an explicit profile and confirmation.
+
+```powershell
+$digest = Read-Host 'Reviewed plan_digest'
+$count = Read-Host 'Reviewed document count'
+uv run --locked --offline python -B -m scripts.index_documents @business --build --confirm-business --expect-plan $digest --expect-documents $count
+```
+
+### 2. Freeze private questions and diagnose coverage
+
+```powershell
+$bid = Read-Host 'READY build_id'
+$target = $business + @('--build-id', $bid)
+uv run --locked --offline python -B -m scripts.calibrate_knowledge @target --inventory --output inventory-v1.json
+```
+
+Keep the inventory and questions in `DATA_DIR/retrieval/<first 12 characters of user_key>/private/<build_id>/`. Use a Git-ignored directory or a location outside Git. Pass only JSON filenames in that directory. Existing outputs are protected, so use new filenames for revisions. Keep private inventories, questions, reports, actual IDs and source text out of Git.
+
+Create a UTF-8 `draft-v1.json` in this directory with `schema_version=1`, a `dataset_id`, the inventory's `snapshot_sha256` and a `questions` array. Give each question a unique `id` and `query`.
+
+- Include at least three `kind=positive` questions. Supply an array of strings in `expected_facts` and a nested array in `required_evidence_groups`. Every group must match. Any equivalent anchor in a group suffices. Give each anchor a `document_id` and a short `quote` from the parsed text. Located anchors bind the text hash and zero-based, half-open character offsets. Review ambiguous, stale or cross-chunk quotes against the source.
+- Include at least two `kind=negative` questions. Confirm that the entire snapshot lacks the answer, provide a `reason` and omit positive anchors.
+
+```powershell
+$frozen = 'frozen-v1.json'
+uv run --locked --offline python -B -m scripts.calibrate_knowledge @target --locate --questions draft-v1.json --output $frozen
+uv run --locked --offline python -B -m scripts.calibrate_knowledge @target --check --questions $frozen
+uv run --locked --offline python -B -m scripts.calibrate_knowledge @target --diagnose --questions $frozen --output trace-v1.json
+```
+
+Compare `recall_covered` and `selected_covered` with `required_groups`. A high top score alone cannot establish complete coverage. For recall gaps, check the corpus, chunk boundaries and anchors. If recall is complete, inspect reranking, deduplication, diversity and budgets. Record the rationale for adding equivalent evidence, freeze a new version and retain the earlier set. Keep difficult questions.
+
+### 3. Generate the immutable calibration package
+
+```powershell
+uv run --locked --offline python -B -m scripts.calibrate_knowledge @target --calibrate --questions $frozen --confirm-business
+uv run --locked --offline python -B -m scripts.index_documents @business --status
+```
+
+Replay the full selection policy at 101 thresholds from 0.00 to 1.00. Every positive must cover all required groups and every negative must yield no passages. Choose the midpoint of the longest consecutive passing interval, rounding half steps up. Break ties by the higher upper bound. Stop if no threshold qualifies. Inspect single-point intervals carefully. After an independent replay, find `report.json` and `agent-calibration.json` under `reports/releases/<build_id>/<calibration_id>/` in the user's retrieval directory. Review the evidence, reasons for abstention, sensitive passages and question digest. Never replace a report manually or copy the Qinghe threshold.
+
+### 4. Approve and activate atomically
+
+**This step switches the business release.** Stop chat, drain in-flight requests and pause imports. Manually set `RETRIEVAL_MIN_SCORE` to the approved value in both the publication and service environments. The scripts leave `.env` untouched. Run `--status` again. Check that valid and threshold_matches are true for the intended build, package and question set. Enter `none` for the expected generation only on first activation with no active version.
+
+```powershell
+$generation = Read-Host 'Reviewed generation (none for first activation)'
+$cid = Read-Host 'Approved 64-character calibration_id'
+uv run --locked --offline python -B -m scripts.index_documents @business --activate $bid --confirm-business --expect-generation $generation --approve-calibration $cid
+uv run --locked --offline python -B -m scripts.index_documents @business --status
+```
+
+Compare the returned build, calibration ID and generation with status. One atomic local file replacement records both index and calibration references for the current and previous versions. External configuration and databases are outside that operation. Repeating activation of the same build and package returns `ALREADY_ACTIVE` without advancing the generation. Existing V1 releases retain their original reader. Migrate an active business V1 pointer separately before switching. A missing or damaged V2 package blocks chat without falling back to the legacy global file.
+
+### 5. Replay the active release and restart
+
+Run a fresh process with the intended settings and matching frozen filename. This reads business data and runs local retrieval without an Agent. Check that production retrieval reproduces the selected passage IDs in order, the positive and negative counts, and the generation. Restart with the original permissions only after successful replay. A process that observes a generation change must restart even after rollback to the same build.
+
+```powershell
+$bid = Read-Host 'Active build_id'
+$cid = Read-Host 'Active calibration_id'
+$frozen = Read-Host 'Matching frozen JSON filename'
+uv run --locked --offline python -B -m scripts.calibrate_knowledge --profile business --build-id $bid --verify-active --calibration-id $cid --questions $frozen
+```
+
+The first personal release contained 10 documents and 415 chunks. Its passing interval was [0.09, 0.91] and its threshold was 0.5. Active replay passed 6/6 positives and 4/4 negatives on that snapshot's calibration questions. Evaluate held-out questions and live answer quality separately. Remote disclosure and live inference require separate authorization.
+
+### 6. Rollback and incident handling
+
+Expect `INDEX_NO_PREVIOUS` on first publication. If replay fails, keep chat stopped and preserve the evidence. **Only run the next block for an approved rollback with a previous version.** Stop and drain chat, inspect previous and its package, manually set the previous threshold and confirm the number of newer documents to exclude. Missing, modified or reimported historical documents block rollback.
+
+```powershell
+$generation = Read-Host 'Current generation'
+$previous = Read-Host 'Reviewed previous build_id'
+$excluded = Read-Host 'Approved number of new documents to exclude'
+uv run --locked --offline python -B -m scripts.index_documents --profile business --rollback --confirm-business --expect-generation $generation --expect-previous $previous --confirm-excluded $excluded
+```
+
+Check status, replay the previous question set and restart. Business documents, sessions and stored citation snapshots remain intact. A stale command cannot reverse the rollback. For exit code 4, an uncertain write or an interruption, stop writes and inspect status, manifests and resource ownership. Avoid blind retries, forced lock removal, collection deletion and manual pointer edits. For API action `check_request`, look up the original request ID first. For `check_service`, inspect readiness and configuration.
 
 ## LLM Verification
 
@@ -503,7 +604,20 @@ uv run pytest -v
 
 The default test suite does not access live LLM APIs. Some dependency verification tests require configured local MongoDB and Milvus services. Slow model-loading tests are excluded by default.
 
-### Stage 6 acceptance
+### Stage 7.1 acceptance
+
+In PowerShell 7, put temporary files and uv, pytest, Ruff, mypy and Torch caches in a writable E-drive directory outside the repository. Windows must allow hard links on the same volume. The eight integration cases are part of the 66 Stage 7.1 cases, including six tokenizer regressions from 7.1a. Integration uses synthetic documents, temporary indexes, in-process ASGI, the real Agent graph and mocked SDK responses.
+
+The closeout target is **1041 passed, 2 deselected, 0 skipped** (975 from Stage 6 plus 66). First check that both MongoDB ping and Milvus collection listing pass on the VM. The default suite deselects two slow local-model tests. Live inference requires separate approval. Record actual counts and reasons for any failures or skips.
+
+```powershell
+uv run --locked --offline pytest test/test_stage7_personal_integration.py -v -rs --tb=short
+uv run --locked --offline pytest test/test_business_index.py test/test_bge_token_alignment.py test/test_business_diagnostics.py test/test_business_calibration.py test/test_business_release.py test/test_stage7_personal_integration.py -q -rs --tb=short
+uv run --locked --offline pytest test/test_dependencies.py -k 'mongodb_ping or milvus_list_collections' -q -rs --tb=no
+uv run --locked --offline pytest -q -rs --tb=short
+```
+
+### Stage 6 acceptance baseline
 
 In PowerShell 7 point `TEMP`, `TMP`, `TMPDIR` and tool caches at a writable E-drive folder outside the repository. Stage 5B atomic report tests require hard-link permissions on Windows. Offline integration uses in-process ASGI, the real Agent graph and synthetic SDK responses. Run the 16 Stage 6.8 cases, the 152 Stage 6 cases (150 plus two Uvicorn checks) and the 60 cross-stage integration cases. These groups overlap.
 
@@ -519,7 +633,7 @@ uv run --locked --offline mypy --platform win32 .
 git diff --check
 ```
 
-At closeout, start both VM services and configure MongoDB and Milvus. Require two passing connectivity checks. The default full-suite target is **975 passed, 2 deselected, 0 skipped** (823 + 152). A skipped probe is unverified. The two slow local-model tests and separately authorized live inference are outside this count.
+Stage 6 closed with 975 passed and 2 deselected (823 + 152). Use Stage 7.1 for the current target.
 
 ```powershell
 uv run --locked --offline pytest test/test_dependencies.py -k 'mongodb_ping or milvus_list_collections' -v -rs
@@ -528,7 +642,7 @@ uv run --locked --offline pytest -q -rs --tb=short
 
 ### Stage 5B acceptance baseline
 
-At Stage 5B closeout there were 16 integration cases, 44 across three stages and 160 in Stage 5B. The default run recorded 823 passed and 2 deselected. The following commands are historical. Use Stage 6 for the current target. Run slow tests separately when local model loading is intended.
+At Stage 5B closeout there were 16 integration cases, 44 across three stages and 160 in Stage 5B. The default run recorded 823 passed and 2 deselected. The following commands are historical. Use Stage 7.1 for the current target. Run slow tests separately when local model loading is intended.
 
 ```powershell
 uv run --locked --offline pytest test/test_stage5b_integration.py -v
@@ -583,14 +697,15 @@ uv pip check
 | 4 | LangGraph single-agent loop | Completed |
 | 5A | Document ingestion | Completed |
 | 5B | Knowledge retrieval and citations | Completed |
-| 6 | Local API and persistent sessions | Implemented, final acceptance pending |
+| 6 | Local API and persistent sessions | Completed |
+| 7.1 | Personal knowledge base publication and calibration | Implemented, pending review |
 
 ## Current Limitations
 
 - P0 currently supports only a single-tool execution loop. Multi-tool collaboration is not implemented.
 - KnowledgeAgent currently provides only an asynchronous execution entry point.
 - SQLite checkpointing is planned for P1. In-graph execution cannot yet resume.
-- A single fixed user is supported. Business index writes and calibration publication are unavailable through the CLI. Validate personal data separately.
+- One fixed user and one local worker. Each release needs local calibration and approval. Qinghe results apply only to its own dataset.
 - Only a loopback, non-streaming API is available. Multi-user authentication, SSE and multiple agents are out of scope.
 - The project is under active development and has no formal release yet.
 
@@ -601,6 +716,7 @@ uv pip check
 - `stage-3-complete`: Tool Calling and Tool Registry
 - `stage-4-complete`: LangGraph single-agent loop
 - `stage-5a-complete`: Document ingestion and Manifest V1
-- `stage-5b-complete` records retrieval and citations. The Stage 6 tag awaits full regression and review of live checks.
+- `stage-5b-complete` records retrieval and citations.
+- `stage-6-complete` records persistent sessions and the local API at `bfd4801`.
 
 Stage tags are development milestones rather than separate software releases.
