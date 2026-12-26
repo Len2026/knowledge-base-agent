@@ -18,6 +18,7 @@ from knowledge_base_agent.documents.models import (
     VersionOne,
     attempt_key,
 )
+from knowledge_base_agent.retrieval import ranking
 from knowledge_base_agent.retrieval.chunking import restore_text
 from knowledge_base_agent.retrieval.evaluation import Groups, coverage, keys, sha
 from knowledge_base_agent.retrieval.index_catalog import IndexCatalog
@@ -317,3 +318,147 @@ def summary(prepared: Prepared, results: Sequence[SearchDiagnostic]) -> list[Row
         }
         for q, groups, d in zip(prepared.frozen.questions, prepared.groups, results, strict=True)
     ]
+
+
+class RankedHit(_Strict):
+    """私有复核用位置。禁止写入原文、问题、文件名和本地路径。"""
+
+    chunk_id: SHA256
+    document_id: UUID4String
+    chunk_no: NonNegativeInt
+    start_char: NonNegativeInt
+    end_char: PositiveInt
+    dense_score: float = Field(ge=-1.0001, le=1.0001, allow_inf_nan=False)
+    rerank_score: float = Field(ge=0, le=1, allow_inf_nan=False)
+
+
+class Trial(_Strict):
+    id: Identifier
+    groups: tuple[tuple[SHA256, ...], ...]
+    ranked: tuple[RankedHit, ...]
+    selected: tuple[SHA256, ...]
+
+
+class Choice(_Strict):
+    low: int
+    high: int
+    percent: int
+
+
+class GridPoint(_Strict):
+    percent: int
+    positives_passed: NonNegativeInt
+    negatives_passed: NonNegativeInt
+
+
+def choose(points: Sequence[int]) -> Choice:
+    """输入为升序、互异的整数百分位。连续区间等长时优先更高上界。"""
+    if not points:
+        raise QuestionError("CALIBRATION_NO_THRESHOLD")
+    if list(points) != sorted(set(points)) or not 0 <= points[0] <= points[-1] <= 100:
+        raise QuestionError("CALIBRATION_GRID_INVALID")
+    intervals: list[tuple[int, int]] = []
+    start = last = points[0]
+    for p in points[1:]:
+        if p != last + 1:
+            intervals.append((start, last))
+            start = p
+        last = p
+    intervals.append((start, last))
+    lo, hi = max(intervals, key=lambda pair: (pair[1] - pair[0], pair[1]))
+    return Choice(low=lo, high=hi, percent=(lo + hi + 1) // 2)
+
+
+def _selection(d: SearchDiagnostic, percent: int) -> tuple[str, ...]:
+    return keys(ranking.select(d.ranked, 5, minimum=percent / 100))
+
+
+def trials(
+    prepared: Prepared, results: Sequence[SearchDiagnostic], percent: int
+) -> tuple[Trial, ...]:
+    rows = []
+    for q, groups, d in zip(prepared.frozen.questions, prepared.groups, results, strict=True):
+        ranked = tuple(
+            RankedHit(
+                chunk_id=h.metadata.chunk_id,
+                document_id=h.metadata.document_id,
+                chunk_no=h.metadata.chunk_no,
+                start_char=h.metadata.start_char,
+                end_char=h.metadata.end_char,
+                dense_score=h.dense_score,
+                rerank_score=h.rerank_score,
+            )
+            for h in d.ranked
+        )
+        rows.append(
+            Trial(
+                id=q.id,
+                groups=tuple(tuple(sorted(g)) for g in groups),
+                ranked=ranked,
+                selected=_selection(d, percent),
+            )
+        )
+    return tuple(rows)
+
+
+def _passed(groups: Groups, ids: Sequence[str]) -> bool:
+    return coverage(groups, ids) == len(groups) if groups else not ids
+
+
+def scan(
+    prepared: Prepared, results: Sequence[SearchDiagnostic]
+) -> tuple[Choice, tuple[GridPoint, ...]]:
+    pairs = tuple(zip(prepared.groups, results, strict=True))
+    for number, (groups, d) in enumerate(pairs, 1):
+        if coverage(groups, keys(d.ranked)) != len(groups):
+            raise QuestionError("CALIBRATION_RECALL_MISS", number)
+    grid = []
+    valid = []
+    for p in range(101):
+        pos = neg = 0
+        for groups, d in pairs:
+            if _passed(groups, _selection(d, p)):
+                if groups:
+                    pos += 1
+                else:
+                    neg += 1
+        grid.append(GridPoint(percent=p, positives_passed=pos, negatives_passed=neg))
+        if pos + neg == len(pairs):
+            valid.append(p)
+    return choose(valid), tuple(grid)
+
+
+@dataclass(frozen=True, slots=True)
+class Verified:
+    choice: Choice
+    grid: tuple[GridPoint, ...]
+    first: tuple[Trial, ...]
+    replay: tuple[tuple[str, ...], ...]
+    fingerprint: str
+
+
+def calibrate(prepared: Prepared, run: Callable[[], tuple[SearchDiagnostic, ...]]) -> Verified:
+    """每个网格点只重放内存排名。确定阈值后独立完成第二次全量检索。"""
+    first = run()
+    choice, grid = scan(prepared, first)
+    rows = trials(prepared, first, choice.percent)
+    second = run()
+    replay = []
+    if len(second) != len(rows):
+        raise QuestionError("CALIBRATION_REPLAY_MISMATCH")
+    for n, (groups, row, a, b) in enumerate(
+        zip(prepared.groups, rows, first, second, strict=True), 1
+    ):
+        ids = _selection(b, choice.percent)
+        if (
+            a.build_id != prepared.frozen.build_id
+            or b.build_id != a.build_id
+            or a.fingerprint != first[0].fingerprint
+            or b.fingerprint != a.fingerprint
+            or b.recalled != a.recalled
+            or ids != row.selected
+            or not _passed(groups, ids)
+        ):
+            raise QuestionError("CALIBRATION_REPLAY_MISMATCH", n)
+        replay.append(ids)
+    return Verified(choice, grid, rows, tuple(replay), first[0].fingerprint)

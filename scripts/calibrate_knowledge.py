@@ -1,4 +1,4 @@
-"""7.1b 个人库候选。题集和文件名清单只在当前用户的私有目录中流转。"""
+"""7.1c 个人库候选诊断与校准。题集和文件名清单只在当前用户的私有目录中流转。"""
 
 import argparse
 import json
@@ -7,8 +7,8 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Sequence
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from collections.abc import Callable, Sequence
+from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -23,11 +23,13 @@ from knowledge_base_agent.documents.repository import MongoDocumentRepository, c
 from knowledge_base_agent.integrations.bge import BGEEmbedder, BGEReranker, BGERuntime
 from knowledge_base_agent.integrations.milvus.store import MilvusIndexStore, connect
 from knowledge_base_agent.retrieval import business_calibration as bc
+from knowledge_base_agent.retrieval import release
 from knowledge_base_agent.retrieval.chunking import DocumentChunker
 from knowledge_base_agent.retrieval.config import RERANKER, inspect_model
 from knowledge_base_agent.retrieval.document_source import LocalDocumentSource
 from knowledge_base_agent.retrieval.index_catalog import IndexCatalog
 from knowledge_base_agent.retrieval.index_service import current_recipe
+from knowledge_base_agent.retrieval.models import SearchDiagnostic
 from knowledge_base_agent.retrieval.search_service import SearchService, pin_candidate
 from knowledge_base_agent.retrieval.token_budget import TokenBudget, digest
 from scripts.index_documents import _prepare_encoder, _verify_inventory
@@ -47,10 +49,11 @@ def _arguments(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--profile", choices=("business",), required=True)
     parser.add_argument("--build-id", required=True)
     modes = parser.add_mutually_exclusive_group(required=True)
-    for action in ("inventory", "locate", "check", "diagnose"):
+    for action in ("inventory", "locate", "check", "diagnose", "calibrate"):
         modes.add_argument("--" + action, dest="mode", action="store_const", const=action)
+    parser.add_argument("--confirm-business", action="store_true", help="仅确认写本地候选校准包")
     parser.add_argument("--questions", help="私有目录下的草稿或已冻结 JSON 文件名")
-    parser.add_argument("--output", help="仅 inventory / locate 使用，禁止覆盖")
+    parser.add_argument("--output", help="inventory / locate 必填，diagnose 可选，禁止覆盖")
     raw = list(sys.argv[1:] if argv is None else argv)
     opts = [s.partition("=")[0] for s in raw if s.startswith("--")]
     args = parser.parse_args(raw)
@@ -58,7 +61,11 @@ def _arguments(argv: Sequence[str] | None) -> argparse.Namespace:
         len(opts) != len(set(opts))
         or not re.fullmatch(r"[0-9a-f]{32}", args.build_id)
         or (args.mode != "inventory") != (args.questions is not None)
-        or (args.mode in {"inventory", "locate"}) != (args.output is not None)
+        or (args.mode == "calibrate") != args.confirm_business
+        or (
+            args.mode != "diagnose"
+            and (args.mode in {"inventory", "locate"}) != (args.output is not None)
+        )
         or any(
             name is not None and not _NAME.fullmatch(name) for name in (args.questions, args.output)
         )
@@ -70,6 +77,11 @@ def _arguments(argv: Sequence[str] | None) -> argparse.Namespace:
 def _path(catalog: IndexCatalog, bid: str, name: str) -> Path:
     key = f"{catalog.base}/private/{bid}/{name}"
     path = catalog.storage.resolve_path(key)
+    _guard(path)
+    return path
+
+
+def _guard(path: Path) -> None:
     root = next((p for p in path.parents if (p / ".git").exists()), None)
     if path.is_relative_to(PROJECT_ROOT):
         root = PROJECT_ROOT
@@ -85,7 +97,6 @@ def _path(catalog: IndexCatalog, bid: str, name: str) -> Path:
         )
         if result.returncode != 0:
             raise RetrievalError("私人文件必须被 Git 忽略", code="PRIVATE_PATH_UNSAFE")
-    return path
 
 
 def _read(path: Path) -> bytes:
@@ -114,7 +125,15 @@ def _private_opener(path: str, flags: int) -> int:
     return os.open(path, flags, 0o600)
 
 
-def _diagnose(cfg: Settings, candidate: bc.Candidate, prepared: bc.Prepared) -> Report:
+def _diagnose(
+    cfg: Settings,
+    candidate: bc.Candidate,
+    prepared: bc.Prepared,
+    *,
+    calibrating: bool,
+    verify: Callable[[], None],
+    trace: Report | None,
+) -> Report:
     settings = cfg.retrieval
     if (settings.recall_k, settings.top_k) != (20, 5):
         raise RetrievalError("诊断需要标准检索配置", code="CALIBRATION_SETTINGS_INVALID")
@@ -148,14 +167,53 @@ def _diagnose(cfg: Settings, candidate: bc.Candidate, prepared: bc.Prepared) -> 
             recipe=recipe,
             reranker_fingerprint=fingerprint,
         )
-        results = bc.diagnose(candidate, prepared, service, verify_models)
-        store.ensure_loaded(candidate.manifest.target, candidate.manifest.collection_id)
-        return {"fingerprint": results[0].fingerprint, "results": bc.summary(prepared, results)}
+
+        def run() -> tuple[SearchDiagnostic, ...]:
+            data = bc.diagnose(candidate, prepared, service, verify_models)
+            store.ensure_loaded(candidate.manifest.target, candidate.manifest.collection_id)
+            return data
+
+        if not calibrating:
+            results = run()
+            if trace is not None:
+                trace.update(
+                    fingerprint=results[0].fingerprint,
+                    trials=[t.model_dump(mode="json") for t in bc.trials(prepared, results, 0)],
+                )
+            return {"fingerprint": results[0].fingerprint, "results": bc.summary(prepared, results)}
+
+        result = bc.calibrate(prepared, run)
+        package = release.make_report(prepared, candidate.manifest, result, fingerprint)
+
+        def before_write() -> None:
+            verify_models()
+            store.ensure_loaded(candidate.manifest.target, candidate.manifest.collection_id)
+            verify()
+
+        reused = release.publish(candidate.catalog, package, guard=_guard, verify=before_write)
+        choice = result.choice
+        return {
+            "calibration_id": package.calibration_id,
+            "min_score": choice.percent / 100,
+            "interval": [choice.low / 100, choice.high / 100],
+            "boundary_sensitive": choice.low == choice.high,
+            "replayed": True,
+            "reused": reused,
+            "fingerprint": result.fingerprint,
+            "grid_points": len(result.grid),
+            "requires_review": True,
+        }
 
 
 def _run(cfg: Settings, args: argparse.Namespace) -> Report:
     storage = business_storage(cfg)
     catalog = IndexCatalog(storage, index_scope(cfg, storage))
+    with catalog.writer() if args.mode == "calibrate" else nullcontext():
+        return _execute(cfg, args, catalog)
+
+
+def _execute(cfg: Settings, args: argparse.Namespace, catalog: IndexCatalog) -> Report:
+    storage = catalog.storage
     ref, m = pin_candidate(catalog, args.build_id)
     output = _path(catalog, ref.build_id, args.output) if args.output else None
     if output is not None and output.exists():
@@ -170,6 +228,19 @@ def _run(cfg: Settings, args: argparse.Namespace) -> Report:
         "documents": m.documents,
         "chunks": m.chunks,
     }
+    if args.mode in ("check", "calibrate"):
+        active = catalog.active()
+        report.update(
+            profile="business",
+            mongo_database=cfg.mongo.database,
+            milvus_database=index_database("business"),
+            prefix=catalog.scope.prefix,
+            environment=catalog.scope.environment[:12],
+            user_key=catalog.scope.user_key[:12],
+            current=active.current.build_id if active else None,
+            previous=active.previous.build_id if active and active.previous else None,
+            generation=m.base_generation,
+        )
     artifact: Report | None = None
     with create_mongo_client(cfg.mongo) as client:
         user = cfg.app.default_user_id
@@ -193,8 +264,28 @@ def _run(cfg: Settings, args: argparse.Namespace) -> Report:
             )
             if args.mode == "locate":
                 artifact = frozen.model_dump(mode="json")
-            elif args.mode == "diagnose":
-                report.update(_diagnose(cfg, candidate, prepared))
+            elif args.mode in ("diagnose", "calibrate"):
+
+                def verify() -> None:
+                    _verify_inventory(cfg, client, m.snapshot)
+                    candidate.verify()
+                    if _read(_path(catalog, ref.build_id, args.questions)) != raw:
+                        raise RetrievalError("题集已变", code="QUESTIONS_STALE")
+
+                if output is not None:
+                    artifact = dict(report)
+                report.update(
+                    _diagnose(
+                        cfg,
+                        candidate,
+                        prepared,
+                        calibrating=args.mode == "calibrate",
+                        verify=verify,
+                        trace=artifact,
+                    )
+                )
+                if args.mode == "calibrate":
+                    return report
         _verify_inventory(cfg, client, m.snapshot)
         candidate.verify()
     if file is not None and _read(_path(catalog, ref.build_id, args.questions)) != raw:
@@ -227,6 +318,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if isinstance(exc, bc.QuestionError) and exc.number is not None:
             report["question_number"] = exc.number
         code = 3 if isinstance(exc, RetrievalError) else 1
+        if exc.code == "CALIBRATION_WRITE_UNKNOWN":
+            code = 4
     except Exception:
         report["error_code"] = "CALIBRATION_OPERATION_FAILED"
         code = 1
