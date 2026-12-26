@@ -8,6 +8,7 @@ from typing import Protocol
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from knowledge_base_agent.agent.progress import SearchStep, report_search
 from knowledge_base_agent.core.exceptions import RetrievalError, ToolError
 from knowledge_base_agent.retrieval import ranking
 from knowledge_base_agent.retrieval.models import SearchResult
@@ -126,15 +127,22 @@ def create_knowledge_search(runtime: SearchPort, *, user_id: str, build_id: str)
         raise ToolError("检索范围无效", code="INDEX_SCOPE_MISMATCH")
     user_key = sha(user_id)
 
+    def converted(result: SearchResult, query: str, top_k: int) -> SearchEvidence:
+        evidence = _convert(result, user_key, build_id, query, top_k)
+        report_search(SearchStep.HITS if evidence.hits else SearchStep.NO_EVIDENCE)
+        return evidence
+
     def invoke(query: str, top_k: int = 5) -> SearchEvidence:
         with _boundary():
+            report_search(SearchStep.START)
             result = runtime.search(query, top_k)
-            return _convert(result, user_key, build_id, query, top_k)
+            return converted(result, query, top_k)
 
     async def ainvoke(query: str, top_k: int = 5) -> SearchEvidence:
         with _boundary():
+            report_search(SearchStep.START)
             result = await runtime.asearch(query, top_k)
-            return _convert(result, user_key, build_id, query, top_k)
+            return converted(result, query, top_k)
 
     return _KnowledgeTool.from_function(
         func=invoke,

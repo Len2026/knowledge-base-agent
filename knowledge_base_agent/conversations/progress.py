@@ -4,6 +4,8 @@ import asyncio
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from knowledge_base_agent.agent.progress import SearchProgress, SearchStep
+
 if TYPE_CHECKING:
     from knowledge_base_agent.conversations.service import ChatResult
 
@@ -25,6 +27,7 @@ class TurnHandshake:
         loop = asyncio.get_running_loop()
         self._ready: asyncio.Future[Admission] = loop.create_future()
         self._sent: asyncio.Future[None] = loop.create_future()
+        self.progress = SearchProgress()
 
     async def claimed(self, session_id: str, request_id: str, turn_no: int) -> None:
         self._ready.set_result(Admission(session_id, request_id, turn_no, False))
@@ -58,6 +61,10 @@ class TurnExecution:
     def acknowledge_start(self) -> bool:
         """仅首次有效的新轮确认返回 True。回放、超时、重复确认均无需放行。"""
         return self._handshake.acknowledge()
+
+    async def next_progress(self) -> SearchStep | None:
+        """单发送者按序读取，None 表示进度已排空。业务成败仍以 result 为准。"""
+        return await self._handshake.progress.receive()
 
     async def result(self) -> "ChatResult":
         """读同一业务任务的终态。调用方被取消时由外层上下文统一收尾。"""

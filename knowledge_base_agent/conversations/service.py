@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from pydantic import TypeAdapter, ValidationError
 
+from knowledge_base_agent.agent.progress import observe_search
 from knowledge_base_agent.agent.protocol import AgentContext, AgentProtocol, AgentResult
 from knowledge_base_agent.bootstrap.retrieval_agent import require_consent
 from knowledge_base_agent.conversations.history import load_history
@@ -246,6 +247,9 @@ class ChatService:
             )
         )
 
+        # 回放、确认超时、历史读取失败等路径不会进入 Agent，也要唤醒进度读取者。
+        task.add_done_callback(lambda _: handshake.progress.close())
+
         async def drain() -> None:
             # 取走子任务的取消或异常，不能覆盖发送方原有的断开异常。
             await asyncio.gather(task, return_exceptions=True)
@@ -357,7 +361,8 @@ class ChatService:
                 context = AgentContext(
                     session_id=sid, request_id=rid, user_id=self._user, query=query, history=history
                 )
-                result = await agent.run(context)
+                with observe_search(handshake.progress if handshake is not None else None):
+                    result = await agent.run(context)
                 if budget.expired():
                     raise TimeoutError
                 completed = _completed(pending, query, result)
