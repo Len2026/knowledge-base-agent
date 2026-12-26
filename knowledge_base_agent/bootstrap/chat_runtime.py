@@ -198,7 +198,7 @@ async def _start(stack: AsyncExitStack, cfg: Settings, allowed: bool) -> ChatRun
             check_tracing()
             service = await asyncio.to_thread(_search, resources, cfg, storage, client)
             agent = await chat.enter_async_context(
-                retrieval_agent(cfg, service, allow_remote_context=True, require_search=False)
+                retrieval_agent(cfg, service, allow_remote_context=True)
             )
         except AppError as exc:
             if exc.code not in _UNAVAILABLE:

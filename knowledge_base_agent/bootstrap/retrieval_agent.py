@@ -7,7 +7,7 @@ from copy import copy
 from threading import Event
 from typing import Any
 
-from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.tracers.context import _tracing_v2_is_enabled
 from pymongo import MongoClient
 
@@ -30,7 +30,7 @@ from knowledge_base_agent.retrieval.models import ActiveIndex, IndexManifest, Se
 from knowledge_base_agent.retrieval.runtime import SearchRuntime
 from knowledge_base_agent.retrieval.search_service import SearchService
 from knowledge_base_agent.retrieval.token_budget import digest
-from knowledge_base_agent.tools.evidence import sha
+from knowledge_base_agent.tools.evidence import SEARCH_TOOL, sha
 from knowledge_base_agent.tools.executor import ToolExecutor
 from knowledge_base_agent.tools.knowledge_search import create_knowledge_search
 from knowledge_base_agent.tools.registry import ToolRegistry
@@ -65,10 +65,14 @@ class _GuardedClient(LLMClient):
     """两次异步模型调用都在发送前复核绑定，防止工具执行期间切换。"""
 
     service: _BoundSearch
+    finalizer: LLMClient | None = None
 
     async def ainvoke(self, messages: list[BaseMessage]) -> AIMessage:
         check_tracing()
         await asyncio.to_thread(self.service._pin)
+        # 会话共用客户端，只按本轮末条消息选择模型，不能共享调用计数。
+        if self.finalizer is not None and messages and isinstance(messages[-1], ToolMessage):
+            return await self.finalizer.ainvoke(messages)
         return await super().ainvoke(messages)
 
 
@@ -178,16 +182,25 @@ async def retrieval_agent(
         stack.push_async_callback(worker.aclose)
         registry = ToolRegistry()
         registry.register(create_knowledge_search(worker, user_id=user, build_id=build))
-        model = raw.bind_tools(registry.list_tools(), tool_choice="auto")
+        # API 与 CLI 共享同一条 V2 规则。旧版及评测仍保留自动选工具模式。
+        personal = isinstance(pinned, _BoundSearch) and pinned.pointer.schema_version == 2
+        # Qwen4 默认思考模式不支持点名调用工具，仅在首轮关闭。DeepSeek 由工厂关闭。
+        tools = registry.list_tools()
+        if personal and settings.llm.provider == "qwen":
+            model = raw.bind_tools(tools, tool_choice=SEARCH_TOOL, reasoning_effort="none")
+        else:
+            model = raw.bind_tools(tools, tool_choice=SEARCH_TOOL if personal else "auto")
         client: LLMClient
         if isinstance(pinned, _BoundSearch):
             guarded = _GuardedClient(model)
             guarded.service = pinned
+            if personal:
+                guarded.finalizer = LLMClient(raw)
             client = guarded
         else:
             client = LLMClient(model)
         yield KnowledgeAgent(
             client,
             ToolExecutor(registry),
-            retrieval=RetrievalPolicy(user, build, require_search),
+            retrieval=RetrievalPolicy(user, build, require_search=personal or require_search),
         )

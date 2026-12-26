@@ -100,7 +100,7 @@ flowchart TD
 | `MAX_TOOL_CALLS` | 1 |
 | `GRAPH_RECURSION_LIMIT` | 8 |
 
-Direct answers use one model call. A successful tool loop uses two model calls and one tool execution. In retrieval mode, only verified evidence cited in the final answer enters `AgentResult.sources`. Direct answers and abstentions have an empty list. Invalid citations and repeated tool calls fail.
+Modes that allow direct answers use one model call for those answers. A successful tool loop uses two model calls and one tool execution. In retrieval mode, only verified evidence cited in the final answer enters `AgentResult.sources`. Direct answers and abstentions have an empty list. Invalid citations and repeated tool calls fail.
 
 ## Getting Started
 
@@ -339,7 +339,7 @@ Invoke-RestMethod "$root/$sid/messages" -NoProxy -Method Post -ContentType 'appl
 Invoke-RestMethod "$root/$sid/requests/$rid" -NoProxy -SkipHttpErrorCheck
 ```
 
-A successful response includes `session_id`, `request_id`, `turn_no`, `user_message_id`, `assistant_message_id`, `user_seq`, `assistant_seq`, `completed_at`, `answer` and `sources`. Sequence numbers are `2n-1` and `2n`. Failed turns can leave gaps. Only current-turn evidence is returned in first-citation order, preserving all 13 Stage 5B snapshot fields and numeric strings. Direct answers and insufficient evidence return `sources=[]`.
+A successful response includes `session_id`, `request_id`, `turn_no`, `user_message_id`, `assistant_message_id`, `user_seq`, `assistant_seq`, `completed_at`, `answer` and `sources`. Sequence numbers are `2n-1` and `2n`. Failed turns can leave gaps. Only current-turn evidence is returned in first-citation order, preserving all 13 Stage 5B snapshot fields and numeric strings. V2 personal releases allow cited answers and a fixed abstention. Abstentions and legacy direct replies, including their replays, have `sources=[]`.
 
 ### Persistence, idempotency and recovery
 
@@ -468,6 +468,12 @@ uv run --locked --offline python -B -m scripts.calibrate_knowledge --profile bus
 ```
 
 The first personal release contained 10 documents and 415 chunks. Its passing interval was [0.09, 0.91] and its threshold was 0.5. Active replay passed 6/6 positives and 4/4 negatives on that snapshot's calibration questions. Evaluate held-out questions and live answer quality separately. Remote disclosure and live inference require separate authorization.
+
+**V2 personal answers** (API and `scripts.ask_knowledge`). After remote-context authorization, every new question requires one `knowledge_search` call, including general questions, small talk and follow-ups. The first model request names the tool. The second carries its result with no tools bound. The CLI enforces this even without `--require-search`. Legacy releases still permit direct answers by default.
+
+- With sufficient evidence, check markers such as `[S1]` against the returned source refs and the current build ID. Missing or invalid citations fail validation.
+- With no hits, the only successful answer is “当前知识库没有足够依据回答这个问题。” with empty sources. Skipping the search returns HTTP 502 / `AGENT_SEARCH_REQUIRED`. Failed turns add no messages to history.
+- `--verify-active` checks retrieval only. Restart the service after upgrading. With separate consent, test in a new session with fresh request IDs. Completed requests replay their original results.
 
 ### 6. Rollback and incident handling
 
@@ -606,13 +612,14 @@ The default test suite does not access live LLM APIs. Some dependency verificati
 
 ### Stage 7.1 acceptance
 
-In PowerShell 7, put temporary files and uv, pytest, Ruff, mypy and Torch caches in a writable E-drive directory outside the repository. Windows must allow hard links on the same volume. The eight integration cases are part of the 66 Stage 7.1 cases, including six tokenizer regressions from 7.1a. Integration uses synthetic documents, temporary indexes, in-process ASGI, the real Agent graph and mocked SDK responses.
+In PowerShell 7, put temporary files and uv, pytest, Ruff, mypy and Torch caches in a writable E-drive directory outside the repository. Windows must allow hard links on the same volume. The original 66 Stage 7.1 cases include eight integration cases and six tokenizer regressions. Eight new retrieval policy cases bring the group to 74. Integration uses synthetic documents, temporary indexes, in-process ASGI, the real Agent graph and mocked SDK responses.
 
-The closeout target is **1041 passed, 2 deselected, 0 skipped** (975 from Stage 6 plus 66). First check that both MongoDB ping and Milvus collection listing pass on the VM. The default suite deselects two slow local-model tests. Live inference requires separate approval. Record actual counts and reasons for any failures or skips.
+The post-fix target is **1049 passed, 2 deselected, 0 skipped** (1041 from Stage 7.1 plus eight). First check that both MongoDB ping and Milvus collection listing pass on the VM. The default suite deselects two slow local-model tests. Live inference requires separate approval. Record actual counts and reasons for any failures or skips.
 
 ```powershell
+uv run --locked --offline pytest test/test_personal_search_policy.py -v -rs --tb=short
 uv run --locked --offline pytest test/test_stage7_personal_integration.py -v -rs --tb=short
-uv run --locked --offline pytest test/test_business_index.py test/test_bge_token_alignment.py test/test_business_diagnostics.py test/test_business_calibration.py test/test_business_release.py test/test_stage7_personal_integration.py -q -rs --tb=short
+uv run --locked --offline pytest test/test_business_index.py test/test_bge_token_alignment.py test/test_business_diagnostics.py test/test_business_calibration.py test/test_business_release.py test/test_stage7_personal_integration.py test/test_personal_search_policy.py -q -rs --tb=short
 uv run --locked --offline pytest test/test_dependencies.py -k 'mongodb_ping or milvus_list_collections' -q -rs --tb=no
 uv run --locked --offline pytest -q -rs --tb=short
 ```

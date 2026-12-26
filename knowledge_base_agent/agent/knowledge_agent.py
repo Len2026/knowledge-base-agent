@@ -10,7 +10,7 @@ from langgraph.errors import GraphRecursionError
 
 from knowledge_base_agent.agent.citations import RetrievalPolicy, resolve_citations
 from knowledge_base_agent.agent.graph import build_agent_graph
-from knowledge_base_agent.agent.prompts import RETRIEVAL_SYSTEM_PROMPT
+from knowledge_base_agent.agent.prompts import REQUIRED_SEARCH_PROMPT, RETRIEVAL_SYSTEM_PROMPT
 from knowledge_base_agent.agent.protocol import (
     AgentContext,
     AgentResult,
@@ -220,9 +220,7 @@ class KnowledgeAgent:
             # 模型上下文授权不包含将本地 artifact 上传给追踪服务。
             if _tracing_v2_is_enabled():
                 raise AgentError("检索模式不允许外部跟踪", code="AGENT_TRACING_ENABLED")
-            prompt = RETRIEVAL_SYSTEM_PROMPT
-            if policy.require_search:
-                prompt += "\n本次请求必须先调用 knowledge_search，再给出最终回答。"
+            prompt = REQUIRED_SEARCH_PROMPT if policy.require_search else RETRIEVAL_SYSTEM_PROMPT
             initial_state = build_initial_state(context, system_prompt=prompt)
             if initial_state["user_id"] != policy.user_id:
                 raise AgentError("请求用户与知识库不符", code="AGENT_USER_MISMATCH")

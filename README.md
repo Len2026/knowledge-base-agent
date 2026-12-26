@@ -100,7 +100,7 @@ flowchart TD
 | `MAX_TOOL_CALLS` | 1 |
 | `GRAPH_RECURSION_LIMIT` | 8 |
 
-直接回答只调用一次模型。正常工具路径调用两次模型、执行一次工具。检索模式下只有经核验且在最终回答中实际引用的证据会进入 `AgentResult.sources`。普通回答和无证据拒答返回空列表，非法引用或重复工具调用会失败。
+允许直答的模式只需调用一次模型。正常工具路径调用两次模型、执行一次工具。检索模式下只有经核验且在最终回答中实际引用的证据会进入 `AgentResult.sources`。普通回答和无证据拒答返回空列表，非法引用或重复工具调用会失败。
 
 ## 快速开始
 
@@ -339,7 +339,7 @@ Invoke-RestMethod "$root/$sid/messages" -NoProxy -Method Post -ContentType 'appl
 Invoke-RestMethod "$root/$sid/requests/$rid" -NoProxy -SkipHttpErrorCheck
 ```
 
-成功响应包含 `session_id`、`request_id`、`turn_no`、`user_message_id`、`assistant_message_id`、`user_seq`、`assistant_seq`、`completed_at`、`answer` 和 `sources`。序号按 `2n-1`、`2n` 分配，失败轮可留下空号。只有本轮实际引用的证据按首次引用顺序返回，保留 5B 的 13 字段快照和数字字符串。直答或证据不足时 `sources=[]`。
+成功响应包含 `session_id`、`request_id`、`turn_no`、`user_message_id`、`assistant_message_id`、`user_seq`、`assistant_seq`、`completed_at`、`answer` 和 `sources`。序号按 `2n-1`、`2n` 分配，失败轮可留下空号。只有本轮实际引用的证据按首次引用顺序返回，保留 5B 的 13 字段快照和数字字符串。V2 个人库只允许有据回答或证据不足时的固定拒答。后者返回 `sources=[]`，旧版直答及其回放也可为空。
 
 ### 持久化、幂等与恢复
 
@@ -468,6 +468,12 @@ uv run --locked --offline python -B -m scripts.calibrate_knowledge --profile bus
 ```
 
 首发实测为 10 篇、415 片，阈值 0.5，合格区间 [0.09, 0.91]。活动版回放正例 6/6、负例 4/4。以上为该快照的校准题回放，独立留出集和真实问答需另行验证。真实问答及外发必须单独授权。
+
+**V2 个人库问答规则**（API 和 `scripts.ask_knowledge`）。在远程上下文授权通过后，每个新问题均须先调用一次 `knowledge_search`，包括常识题、闲聊和追问。首轮点名工具，第二轮携带当轮工具结果并关闭工具绑定。即使 CLI 省略 `--require-search` 也执行此规则。旧版默认仍允许直答。
+
+- 命中且有充分依据时，核对正文中的 `[S1]` 等标记与 `sources` 中的 `ref` 和当前 `build_id`。缺失或伪造引用会被拒绝。
+- 没有命中时只返回“当前知识库没有足够依据回答这个问题。”和空来源。首轮跳过检索会返回 HTTP 502 / `AGENT_SEARCH_REQUIRED`，失败轮不产生历史消息。
+- `--verify-active` 只复测检索。更新代码后应重启服务，另行授权后用新会话和新 `request_id` 验证问答。已完成的旧请求会按原结果回放。
 
 ### 6. 回滚与故障处理
 
@@ -606,13 +612,14 @@ uv run pytest -v
 
 ### 阶段 7.1 验收
 
-PowerShell 7 下，先把临时目录与 uv、pytest、Ruff、mypy、Torch 缓存放在仓库外的 E 盘可写目录。Windows 需允许同卷硬链接。专项 8 项包含在 7.1 累计 66 项内，累计数含 7.1a 的 6 项分词回归。集成使用合成资料、临时索引、进程内 ASGI、真实 Agent 图和模拟 SDK 响应。
+PowerShell 7 下，先把临时目录与 uv、pytest、Ruff、mypy、Torch 缓存放在仓库外的 E 盘可写目录。Windows 需允许同卷硬链接。7.1 原有 66 项含 8 项个人库集成和 6 项分词回归。新增 8 项检索策略测试后共 74 项。集成使用合成资料、临时索引、进程内 ASGI、真实 Agent 图和模拟 SDK 响应。
 
-收尾目标为 **1041 passed、2 deselected、0 skipped**（阶段 6 的 975 + 66）。先确认虚拟机 MongoDB ping 和 Milvus 列集合两项均通过。全量默认排除两项 slow 本地模型测试，未授权的真实问答不在验收内。若有失败或跳过，保留实际计数与原因。
+修复后的全量目标为 **1049 passed、2 deselected、0 skipped**（阶段 7.1 基线 1041 + 8）。先确认虚拟机 MongoDB ping 和 Milvus 列集合两项均通过。全量默认排除两项 slow 本地模型测试，未授权的真实问答不在验收内。若有失败或跳过，保留实际计数与原因。
 
 ```powershell
+uv run --locked --offline pytest test/test_personal_search_policy.py -v -rs --tb=short
 uv run --locked --offline pytest test/test_stage7_personal_integration.py -v -rs --tb=short
-uv run --locked --offline pytest test/test_business_index.py test/test_bge_token_alignment.py test/test_business_diagnostics.py test/test_business_calibration.py test/test_business_release.py test/test_stage7_personal_integration.py -q -rs --tb=short
+uv run --locked --offline pytest test/test_business_index.py test/test_bge_token_alignment.py test/test_business_diagnostics.py test/test_business_calibration.py test/test_business_release.py test/test_stage7_personal_integration.py test/test_personal_search_policy.py -q -rs --tb=short
 uv run --locked --offline pytest test/test_dependencies.py -k 'mongodb_ping or milvus_list_collections' -q -rs --tb=no
 uv run --locked --offline pytest -q -rs --tb=short
 ```
