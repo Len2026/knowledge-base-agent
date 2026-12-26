@@ -1,7 +1,8 @@
-"""固定用户的非流式对话服务。每个应用进程在同一个事件循环中共享一个实例。"""
+"""固定用户的对话服务。两种交付方式在同一事件循环中共享一个实例。"""
 
 import asyncio
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, TypeVar
@@ -27,6 +28,7 @@ from knowledge_base_agent.conversations.models import (
     TurnRecord,
     query_digest,
 )
+from knowledge_base_agent.conversations.progress import TurnExecution, TurnHandshake
 from knowledge_base_agent.conversations.protocol import ConversationRepository
 from knowledge_base_agent.core.exceptions import (
     AppError,
@@ -228,8 +230,44 @@ class ChatService:
             raise ConversationError("请求正在处理", code="REQUEST_IN_PROGRESS")
         return ChatResult(row, replayed=True)
 
-    async def ask(
+    @asynccontextmanager
+    async def open_turn(
         self, session_id: str, *, request_id: str, query: str, allow_remote_context: bool = False
+    ) -> AsyncIterator[TurnExecution]:
+        """先等新轮占位或既有回放。发送方写完 start 后确认，退出时不遗留执行任务。"""
+        handshake = TurnHandshake()
+        task = asyncio.create_task(
+            self.ask(
+                session_id,
+                request_id=request_id,
+                query=query,
+                allow_remote_context=allow_remote_context,
+                _handshake=handshake,
+            )
+        )
+
+        async def drain() -> None:
+            # 取走子任务的取消或异常，不能覆盖发送方原有的断开异常。
+            await asyncio.gather(task, return_exceptions=True)
+
+        try:
+            admission = await handshake.wait(task)
+            yield TurnExecution(admission, handshake, task)
+        finally:
+            if not task.done():
+                task.cancel()
+                await _protected(drain())
+            elif not task.cancelled():
+                task.exception()
+
+    async def ask(
+        self,
+        session_id: str,
+        *,
+        request_id: str,
+        query: str,
+        allow_remote_context: bool = False,
+        _handshake: TurnHandshake | None = None,
     ) -> ChatResult:
         """同一用户会话内按 request_id 幂等，重放不占用模型容量。"""
         sid, rid = _uuid(session_id), _uuid(request_id)
@@ -264,11 +302,13 @@ class ChatService:
 
         self._active[sid] = (rid, digest)
         try:
-            return await self._execute(sid, rid, digest, query)
+            return await self._execute(sid, rid, digest, query, _handshake)
         finally:
             del self._active[sid]
 
-    async def _execute(self, sid: str, rid: str, digest: str, query: str) -> ChatResult:
+    async def _execute(
+        self, sid: str, rid: str, digest: str, query: str, handshake: TurnHandshake | None
+    ) -> ChatResult:
         agent = self._agent
         if agent is None or self._preflight is None:
             raise ConversationError("问答服务未就绪", code="CHAT_NOT_READY")
@@ -310,6 +350,9 @@ class ChatService:
                     raise
                 if pending is None:
                     raise _unknown()
+                if handshake is not None:
+                    # 只在确定获得本轮执行权后通知。确认等待共用原有问答超时预算。
+                    await handshake.claimed(sid, rid, pending.turn_no)
                 history = await _protected(asyncio.to_thread(load_history, self._repo, pending))
                 context = AgentContext(
                     session_id=sid, request_id=rid, user_id=self._user, query=query, history=history
