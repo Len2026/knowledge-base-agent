@@ -95,6 +95,21 @@ class LocalTokenizer:
         except Exception:
             raise _invalid() from None
 
+    def input_ids(self, text: str, *, pair: str | None = None) -> list[int]:
+        """与 count(special=True) 共用同一后端、正规化和特殊符号模板。"""
+        try:
+            return self._backend.encode(text, pair=pair, add_special_tokens=True).ids
+        except Exception:
+            raise _invalid() from None
+
+    def matches_vocabulary(self, vocabulary: dict[str, int], pad_id: int) -> bool:
+        """允许包装器的空白规则不同，但模型必须使用同一词表和填充 ID。"""
+        return (
+            type(pad_id) is int
+            and self._backend.token_to_id("<pad>") == pad_id
+            and self._backend.get_vocab() == vocabulary
+        )
+
     def pair_overhead(self) -> int:
         return self._backend.num_special_tokens_to_add(True)
 

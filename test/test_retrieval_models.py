@@ -43,7 +43,9 @@ def _files(path: Path, spec: ModelSpec) -> None:
         "vocab_size": 250002,
         "num_hidden_layers": 24,
     }
-    backend = Tokenizer(models.WordLevel({"unk": 0, "start": 1, "end": 2}, unk_token="unk"))
+    backend = Tokenizer(
+        models.WordLevel({"unk": 0, "start": 1, "end": 2, "<pad>": 3}, unk_token="unk")
+    )
     backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
     backend.post_processor = processors.TemplateProcessing(
         single="start $A end",
@@ -82,7 +84,7 @@ class _Run:
 
 @pytest.fixture
 def run(config: RetrievalSettings, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Run]:
-    create = MagicMock(side_effect=lambda spec, folder, device: spec)
+    create = MagicMock(side_effect=lambda spec, folder, device, tokenizer: spec)
     forward = MagicMock()
     monkeypatch.setattr(rt, "_create", create)
     monkeypatch.setattr(rt, "_forward", forward)
@@ -283,11 +285,6 @@ assert not {'torch', 'FlagEmbedding', 'transformers'} & sys.modules.keys()
     ) -> None:
         import torch
 
-        class Inputs(dict[str, torch.Tensor]):
-            def to(self, device: str) -> "Inputs":
-                assert device == "cpu"
-                return self
-
         class Engine:
             reverse = False
             mismatch = False
@@ -298,6 +295,10 @@ assert not {'torch', 'FlagEmbedding', 'transformers'} & sys.modules.keys()
                 assert options["use_fp16"] is False
                 self.target_devices = options["devices"]
                 self.model = self
+                backend = Tokenizer.from_file(str(Path(path) / "tokenizer.json"))
+                self.tokenizer = SimpleNamespace(
+                    pad_token_id=3, get_vocab=lambda: {} if self.mismatch else backend.get_vocab()
+                )
                 self.rank = Path(path) == config.bge_reranker
                 if self.rank:
                     assert options["normalize"] is True
@@ -319,14 +320,11 @@ assert not {'torch', 'FlagEmbedding', 'transformers'} & sys.modules.keys()
             def parameters(self) -> Iterator[torch.Tensor]:
                 yield torch.ones(1, device="cpu", dtype=torch.float32)
 
-            def tokenizer(self, items: list[str], *args: Any, **kwargs: Any) -> Inputs:
-                assert kwargs["truncation"] is False and len(args) == int(self.rank)
-                width = (6 if self.rank else 3) + int(self.mismatch)
-                mask = torch.ones((len(items), width), dtype=torch.long)
-                return Inputs(input_ids=mask, attention_mask=mask)
-
             def __call__(self, *args: Any, **kwargs: Any) -> Any:
                 assert torch.is_inference_mode_enabled()
+                data = kwargs if self.rank else args[0]
+                assert data["input_ids"].device.type == "cpu"
+                assert data["attention_mask"].shape == data["input_ids"].shape
                 if self.rank:
                     logits = torch.tensor([[2.0], [-2.0]])
                     return SimpleNamespace(logits=logits.flip(0) if self.reverse else logits)

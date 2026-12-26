@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Iterator
 from contextlib import suppress
+from dataclasses import dataclass
 from importlib.metadata import version
 from typing import Any
 from uuid import uuid4
@@ -14,6 +15,7 @@ from knowledge_base_agent.retrieval.chunking import DocumentChunker
 from knowledge_base_agent.retrieval.config import EMBEDDER, inspect_model
 from knowledge_base_agent.retrieval.index_catalog import IndexCatalog
 from knowledge_base_agent.retrieval.models import (
+    ActiveIndex,
     ChunkMetadata,
     CorpusSnapshot,
     DocumentIndex,
@@ -25,6 +27,18 @@ from knowledge_base_agent.retrieval.protocol import DocumentSource, IndexEncoder
 from knowledge_base_agent.retrieval.token_budget import TokenBudget
 
 Report = dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class ConfirmedBuild:
+    """业务 CLI 已核对的计划。独立导入进程不持有索引锁，须复查非完成记录。"""
+
+    generation: str | None
+    source: str
+    settings: str
+    chunks: int
+    verify_inventory: Callable[[CorpusSnapshot], None]
+    prepare_encoder: Callable[[IndexRecipe], None]
 
 
 def _require(ok: bool, code: str) -> None:
@@ -167,17 +181,61 @@ class IndexService:
             _require(current.pop(item.document_id, None) == item, "SOURCE_STALE")
         return sorted(current)
 
-    def build(self, *, force: bool = False) -> Report:
+    def _reuse_ready(
+        self, plan: ConfirmedBuild, snap: CorpusSnapshot, recipe: IndexRecipe
+    ) -> IndexManifest | None:
+        for row in self.catalog.status()["versions"]:
+            # 无法辨认的候选可能是损坏的 READY。先人工核查，避免静默再建一份。
+            _require(row["state"] != "INCOMPLETE", "INDEX_CATALOG_INVALID")
+            if not row["unreferenced"] or row["state"] != "READY":
+                continue
+            _, candidate = self.catalog.read(row["build_id"])
+            if (
+                candidate.base_generation == plan.generation
+                and candidate.snapshot == snap
+                and candidate.recipe == recipe
+            ):
+                return candidate
+        return None
+
+    def _check_base(
+        self, active: ActiveIndex | None, plan: ConfirmedBuild | None, snap: CorpusSnapshot
+    ) -> None:
+        if plan is not None:
+            plan.verify_inventory(snap)
+        _require(self.catalog.active() == active, "INDEX_STALE_BASE")
+
+    def build(self, *, force: bool = False, plan: ConfirmedBuild | None = None) -> Report:
         self.attempt = None
         with self.catalog.writer():
             active = self.catalog.active()
+            generation = active.generation if active else None
+            if plan is not None:
+                _require(not force, "INDEX_BUSINESS_READ_ONLY")
+                _require(plan.generation == generation, "INDEX_STALE_BASE")
             snap = self._snapshot()
+            if plan is not None:
+                self._check_base(active, plan, snap)
+                _require(
+                    plan.source == snap.fingerprint and plan.settings == self.chunker.fingerprint,
+                    "INDEX_PLAN_MISMATCH",
+                )
             recipe = self._settings()
             if active and not force:
                 _, old = self.catalog.read(active.current.build_id, active.current)
                 if old.snapshot == snap and old.recipe == recipe:
                     self._verify(old)
+                    if plan is not None:
+                        _require(old.chunks == plan.chunks, "INDEX_PLAN_MISMATCH")
+                        self._check_base(active, plan, snap)
                     return _report("UNCHANGED", old)
+            if plan is not None:
+                candidate = self._reuse_ready(plan, snap, recipe)
+                if candidate is not None:
+                    _require(candidate.chunks == plan.chunks, "INDEX_PLAN_MISMATCH")
+                    self._verify(candidate)
+                    self._check_base(active, plan, snap)
+                    return {**_report("READY", candidate), "reused": True}
             target = PhysicalIndex(
                 scope=self.catalog.scope, build_id=uuid4().hex, nonce=uuid4().hex
             )
@@ -187,6 +245,11 @@ class IndexService:
             self.attempt = target
             try:
                 hashes, count = self._prepare(target, snap)
+                if plan is not None:
+                    _require(count == plan.chunks, "INDEX_PLAN_MISMATCH")
+                    plan.prepare_encoder(recipe)
+                    self.source.verify_snapshot(snap)
+                    self._check_base(active, plan, snap)
                 key = self.store.create(target)
                 sample = self._write(target, snap, hashes)
                 checksum = self.store.verify(
@@ -194,12 +257,12 @@ class IndexService:
                 )
                 _require(self._settings() == recipe, "INDEX_RECIPE_CHANGED")
                 self.source.verify_snapshot(snap)
-                _require(self.catalog.active() == active, "INDEX_STALE_BASE")
+                self._check_base(active, plan, snap)
                 manifest = IndexManifest(
                     target=target,
                     collection=target.collection,
                     collection_id=key,
-                    base_generation=active.generation if active else None,
+                    base_generation=generation,
                     recipe=recipe,
                     snapshot=snap,
                     documents=len(hashes),

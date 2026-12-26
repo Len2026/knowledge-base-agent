@@ -6,11 +6,12 @@ import gc
 import os
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from importlib.metadata import version
 from pathlib import Path
 from threading import RLock
 from types import TracebackType
-from typing import Any, Self, TypeVar
+from typing import Any, Literal, Self, TypeVar
 
 from knowledge_base_agent.config.settings import PROJECT_ROOT
 from knowledge_base_agent.core.exceptions import RetrievalError
@@ -22,10 +23,30 @@ from knowledge_base_agent.retrieval.config import (
     inspect_model,
     model_root,
 )
-from knowledge_base_agent.retrieval.token_budget import TokenBudget, digest
+from knowledge_base_agent.retrieval.token_budget import LocalTokenizer, TokenBudget, digest
 
 _T = TypeVar("_T")
 _LOAD_LOCK = RLock()
+
+
+class TokenMismatch(RetrievalError):
+    """保留既有错误码，只附加不含文本、路径或 token ID 的阶段标识。"""
+
+    def __init__(self, stage: Literal["fingerprint", "vocabulary", "length", "width"]) -> None:
+        super().__init__("模型分词校验失败", code="MODEL_TOKEN_MISMATCH")
+        self.stage = stage
+
+
+@dataclass(frozen=True, slots=True)
+class _Engine:
+    # FlagEmbedding 包装器析构时会把网络移回 CPU，须持有到 runtime.close()。
+    owner: Any
+    tokenizer: LocalTokenizer
+    pad_id: int
+
+    @property
+    def model(self) -> Any:
+        return self.owner.model
 
 
 @contextmanager
@@ -74,7 +95,7 @@ def _oom(exc: Exception) -> bool:
     )
 
 
-def _create(spec: ModelSpec, folder: Path, device: str) -> Any:
+def _create(spec: ModelSpec, folder: Path, device: str, tokenizer: LocalTokenizer) -> _Engine:
     """1.4.2 从已存在的绝对目录加载，不传仓库名，不执行远程代码。"""
     with _offline():
         from FlagEmbedding import BGEM3FlagModel, FlagReranker
@@ -114,29 +135,47 @@ def _create(spec: ModelSpec, folder: Path, device: str) -> Any:
             "torch.float16" if device == "cuda:0" else "torch.float32"
         ):
             raise RetrievalError("模型设备或精度不一致", code="MODEL_DEVICE_MISMATCH")
-        return engine
+        pad_id = engine.tokenizer.pad_token_id
+        if not tokenizer.matches_vocabulary(engine.tokenizer.get_vocab(), pad_id):
+            raise TokenMismatch("vocabulary")
+        return _Engine(engine, tokenizer, pad_id)
+
+
+def _inputs(
+    engine: _Engine, texts: list[str], query: str | None, lengths: list[int]
+) -> dict[str, Any]:
+    """按预算后端的实际 ID 右填充。有效位按位置生成，不能按 ID 排除正文中的 <pad>。"""
+    import torch
+
+    tokenizer = engine.tokenizer
+    rows = [
+        tokenizer.input_ids(t) if query is None else tokenizer.input_ids(query, pair=t)
+        for t in texts
+    ]
+    sizes = [len(row) for row in rows]
+    if not rows or sizes != lengths or min(sizes) < 1:
+        raise TokenMismatch("length")
+    width = max(sizes)
+    if width > 512:
+        raise TokenMismatch("width")
+    ids = torch.tensor(
+        [row + [engine.pad_id] * (width - len(row)) for row in rows], dtype=torch.long
+    )
+    mask = (torch.arange(width) < torch.tensor(sizes)[:, None]).long()
+    if mask.sum(dim=1).tolist() != lengths or ids.shape != mask.shape:
+        raise TokenMismatch("length")
+    return {"input_ids": ids, "attention_mask": mask}
 
 
 def _forward(
-    engine: Any, device: str, texts: list[str], query: str | None, lengths: list[int]
+    engine: _Engine, device: str, texts: list[str], query: str | None, lengths: list[int]
 ) -> object:
     """直接调用 FlagEmbedding 的单批网络，避免其预演循环吞掉 RuntimeError。"""
     import torch
 
     with torch.inference_mode():
-        args = (texts,) if query is None else ([query] * len(texts), texts)
-        inputs = engine.tokenizer(
-            *args,
-            padding=True,
-            truncation=False,
-            return_tensors="pt",
-            return_attention_mask=True,
-            return_token_type_ids=False,
-        )
-        actual = inputs["attention_mask"].sum(dim=1).tolist()
-        if actual != lengths or inputs["input_ids"].shape[1] > 512:
-            raise RetrievalError("实际分词长度与预算不一致", code="MODEL_TOKEN_MISMATCH")
-        inputs = inputs.to(device)
+        batch = _inputs(engine, texts, query, lengths)
+        inputs = {key: value.to(device) for key, value in batch.items()}
         if query is None:
             output = engine.model(
                 inputs, return_dense=True, return_sparse=False, return_colbert_vecs=False
@@ -159,7 +198,7 @@ class BGERuntime:
         self._closed = False
         self._device: str | None = None
         self._budget: TokenBudget | None = None
-        self._engines: dict[ModelSpec, Any] = {}
+        self._engines: dict[ModelSpec, _Engine] = {}
         self._identities: dict[ModelSpec, dict[str, object]] = {}
 
     def _check_open(self) -> None:
@@ -204,12 +243,12 @@ class BGERuntime:
                     details["tokenizer_config_sha256"],
                 ]
             )
-            if tokenizer.fingerprint != expected:
-                raise RetrievalError("分词文件已变化", code="MODEL_TOKEN_MISMATCH")
+            if not isinstance(tokenizer, LocalTokenizer) or tokenizer.fingerprint != expected:
+                raise TokenMismatch("fingerprint")
             info = {**details, "model_id": spec.model_id, "tokenizer_fingerprint": expected}
             device = self.device
             try:
-                engine = _create(spec, model_root(path, self.root), device)
+                engine = _create(spec, model_root(path, self.root), device, tokenizer)
             except RetrievalError:
                 raise
             except Exception as exc:
