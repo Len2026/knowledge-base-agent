@@ -1,4 +1,4 @@
-"""单次请求绑定一个活动版本。检索失败不降级为无证据。"""
+"""正式检索只绑定活动版本。独立校准入口可对已固定的 READY 候选做只读诊断。"""
 
 import math
 from collections import defaultdict
@@ -18,6 +18,7 @@ from knowledge_base_agent.retrieval.models import (
     Chunk,
     IndexManifest,
     IndexRecipe,
+    IndexReference,
     SearchCalibration,
     SearchCandidate,
     SearchDiagnostic,
@@ -54,6 +55,26 @@ class _Passage:
 
 def _idle() -> None:
     pass
+
+
+def pin_candidate(
+    catalog: IndexCatalog, build_id: str, pinned: IndexReference | None = None
+) -> tuple[IndexReference, IndexManifest]:
+    """仅供离线校准。旧代次、已发布版本和无有效回执的构建均不可用。"""
+    active = catalog.active()
+    ref, manifest = catalog.read(build_id, pinned)
+    if active:
+        _check(
+            build_id != active.current.build_id
+            and (active.previous is None or build_id != active.previous.build_id),
+            "INDEX_NOT_CANDIDATE",
+        )
+    _check(
+        manifest.base_generation == (active.generation if active else None)
+        and catalog.active() == active,
+        "INDEX_STALE_BASE",
+    )
+    return ref, manifest
 
 
 class SearchService:
@@ -95,8 +116,13 @@ class SearchService:
             "INDEX_ACTIVE_CHANGED",
         )
         _, m = self.catalog.read(pointer.current.build_id, pointer.current)
+        _check(pointer.scope == self.catalog.scope, "INDEX_SCOPE_MISMATCH")
+        self._validate_manifest(m)
+        return m
+
+    def _validate_manifest(self, m: IndexManifest) -> None:
         _check(
-            m.target.scope == self.catalog.scope == pointer.scope
+            m.target.scope == self.catalog.scope
             and m.target.scope.prefix == self.settings.collection_prefix
             and m.snapshot.user_key == self.catalog.scope.user_key,
             "INDEX_SCOPE_MISMATCH",
@@ -107,7 +133,6 @@ class SearchService:
             and self.recipe.settings_fingerprint == self.chunker.fingerprint,
             "INDEX_RECIPE_CHANGED",
         )
-        return m
 
     def _fingerprint(self, m: IndexManifest) -> str:
         return digest(
@@ -182,7 +207,13 @@ class SearchService:
         return sorted(found.values(), key=lambda p: (-p.score, p.chunk.metadata.chunk_id))
 
     def _execute(
-        self, query: str, top_k: int | None, *, diagnostic: bool, checkpoint: Callable[[], None]
+        self,
+        query: str,
+        top_k: int | None,
+        *,
+        diagnostic: bool,
+        checkpoint: Callable[[], None],
+        candidate: IndexReference | None = None,
     ) -> SearchResult | SearchDiagnostic:
         start = last = perf_counter()
         timings: dict[str, float] = {}
@@ -200,7 +231,15 @@ class SearchService:
             clean = self.chunker.budget.check_query(query)
             k = self.settings.top_k if top_k is None else top_k
             _check(type(k) is int and 1 <= k <= 5, "TOP_K_INVALID")
-            m = self._pin()
+            if candidate is None:
+                m = self._pin()
+            else:
+                _check(
+                    diagnostic and self.calibration is None and self.expected_build is None,
+                    "INDEX_NOT_CANDIDATE",
+                )
+                _, m = pin_candidate(self.catalog, candidate.build_id, candidate)
+                self._validate_manifest(m)
             fingerprint = self._fingerprint(m)
             minimum = None if diagnostic else self._minimum(fingerprint)
             stage("pin")
@@ -239,6 +278,8 @@ class SearchService:
                 checkpoint()
                 return SearchResult(m.target.build_id, m.target.scope.user_key, chosen)
             dense = ranking.select(ranking.order(candidates, dense=True), k)
+            if candidate is not None:
+                pin_candidate(self.catalog, candidate.build_id, candidate)
             stage("select")
             timings["total"] = round((last - start) * 1000, 3)
             return SearchDiagnostic(
@@ -268,5 +309,10 @@ class SearchService:
         self, query: str, top_k: int | None = None, *, checkpoint: Callable[[], None] = _idle
     ) -> SearchDiagnostic:
         result = self._execute(query, top_k, diagnostic=True, checkpoint=checkpoint)
+        assert isinstance(result, SearchDiagnostic)
+        return result
+
+    def _diagnose_candidate(self, query: str, ref: IndexReference) -> SearchDiagnostic:
+        result = self._execute(query, None, diagnostic=True, checkpoint=_idle, candidate=ref)
         assert isinstance(result, SearchDiagnostic)
         return result
