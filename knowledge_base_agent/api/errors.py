@@ -161,10 +161,10 @@ def _classify(exc: Exception, has_request: bool) -> tuple[int, str, Action]:
     return 500, "INTERNAL_ERROR", "check_request" if has_request else "none"
 
 
-async def error_response(request: Request, exc: Exception) -> JSONResponse:
-    # 只有通过路径或正文模型校验的端点才设置此字段。
+def project_error(exc: Exception, request_id: object) -> tuple[int, ErrorDetail]:
+    """JSON 与流内错误共享类型、错误码及公开字段检查。"""
     try:
-        rid = _UUID.validate_python(getattr(request.state, "request_id", None))
+        rid = _UUID.validate_python(request_id)
     except ValidationError:
         rid = None
     status, code, action = _classify(exc, rid is not None)
@@ -173,15 +173,18 @@ async def error_response(request: Request, exc: Exception) -> JSONResponse:
         cause = exc.cause_code
     if status >= 500:
         logger.warning("http status=%d code=%s request_id=%s", status, code, rid)
-    body = ErrorOut(
-        error=ErrorDetail(
-            code=code,
-            message=_CONFLICTS.get(code, _MESSAGES[status]),
-            request_id=rid,
-            cause_code=cause,
-            next_action=action,
-        )
+    return status, ErrorDetail(
+        code=code,
+        message=_CONFLICTS.get(code, _MESSAGES[status]),
+        request_id=rid,
+        cause_code=cause,
+        next_action=action,
     )
+
+
+async def error_response(request: Request, exc: Exception) -> JSONResponse:
+    status, detail = project_error(exc, getattr(request.state, "request_id", None))
+    body = ErrorOut(error=detail)
     headers = {}
     if isinstance(exc, HTTPException) and status == 405 and exc.headers:
         if (allow := exc.headers.get("Allow")) in {"GET", "POST"}:

@@ -3,12 +3,12 @@
 import re
 from collections.abc import Iterator
 from enum import Enum, auto
-from typing import Final, TypedDict, get_args
+from typing import Final, TypedDict
 
 from knowledge_base_agent.agent.citations import _REF
 from knowledge_base_agent.agent.prompts import INSUFFICIENT
-from knowledge_base_agent.api.errors import _CONFLICTS, _MESSAGES, _classify
-from knowledge_base_agent.api.schemas import ChatOut, ErrorDetail
+from knowledge_base_agent.api.errors import project_error
+from knowledge_base_agent.api.schemas import ChatOut
 from knowledge_base_agent.api.stream_schemas import (
     DELTA_CHARS,
     CompletedData,
@@ -20,8 +20,8 @@ from knowledge_base_agent.api.stream_schemas import (
     ToolOutcome,
     ToolStartData,
 )
-from knowledge_base_agent.conversations.models import CompletedTurn, FailureCode
-from knowledge_base_agent.conversations.service import ChatResult, RequestFailed
+from knowledge_base_agent.conversations.models import CompletedTurn
+from knowledge_base_agent.conversations.service import ChatResult
 
 MEDIA_TYPE: Final = "text/event-stream; charset=utf-8"
 HEARTBEAT: Final = b": ping\n\n"
@@ -139,17 +139,7 @@ class StreamFrames:
         self._expect(_Phase.STARTED, _Phase.SEARCHING, _Phase.HITS, _Phase.EMPTY)
         if self._first.replayed:
             raise StreamProtocolError("不能改变已完成的回放结果")
-        status, code, action = _classify(exc, has_request=True)
-        cause = None
-        if isinstance(exc, RequestFailed) and exc.cause_code in get_args(FailureCode):
-            cause = exc.cause_code
-        detail = ErrorDetail(
-            code=code,
-            message=_CONFLICTS.get(code, _MESSAGES[status]),
-            request_id=self._first.request_id,
-            cause_code=cause,
-            next_action=action,
-        )
+        status, detail = project_error(exc, self._first.request_id)
         frame = _frame(ErrorData(**self._header(self._next), http_status=status, error=detail))
         self._phase = _Phase.CLOSED
         return frame
