@@ -136,12 +136,19 @@ class ChatRuntime:
     """每个请求在 operation 范围内借用同一服务。关闭先拒绝新借用，再排空已有请求。"""
 
     def __init__(
-        self, chat: ChatService, client: _Client, check: _Check | None, reason: str | None
+        self,
+        chat: ChatService,
+        client: _Client,
+        check: _Check | None,
+        reason: str | None,
+        *,
+        require_search: bool = True,
     ) -> None:
         self._chat = chat
         self._client = client
         self._check = check
         self._reason = reason
+        self.require_search = require_search
         self._stopping = False
         self._count = 0
         self._idle = asyncio.Event()
@@ -223,7 +230,7 @@ async def _start(stack: AsyncExitStack, cfg: Settings, allowed: bool) -> ChatRun
 
         bound = ChatService(repo, user_id=user, agent=agent, preflight=check)
         stack.push_async_callback(chat.pop_all().aclose)
-        return ChatRuntime(bound, client, check, None)
+        return ChatRuntime(bound, client, check, None, require_search=agent.require_search)
 
 
 @asynccontextmanager

@@ -1,4 +1,4 @@
-"""八个 HTTP 入口。只借用本次应用生命周期内的服务，业务决策留给 ChatService。"""
+"""九个 HTTP 入口。只借用本次应用生命周期内的服务，业务决策留给 ChatService。"""
 
 import json
 import re
@@ -23,6 +23,7 @@ from knowledge_base_agent.api.schemas import (
     decode_cursor,
     encode_cursor,
 )
+from knowledge_base_agent.api.stream_response import StreamResponse
 from knowledge_base_agent.bootstrap.chat_runtime import _UNAVAILABLE, ChatRuntime
 from knowledge_base_agent.conversations.models import SessionCursor
 from knowledge_base_agent.conversations.service import ChatService
@@ -184,6 +185,21 @@ async def ask(
     if result.replayed:
         response.headers["Idempotent-Replayed"] = "true"
     return ChatOut.from_turn(result.turn)
+
+
+@router.post(
+    _MESSAGES + "/stream",
+    response_class=StreamResponse,
+    status_code=200,
+    responses={200: {"content": {"text/event-stream": {"schema": {"type": "string"}}}}},
+)
+async def stream_messages(
+    session_id: UUID4String, body: ChatIn, request: Request
+) -> StreamResponse:
+    # 路由返回时函数作用域依赖已释放。由响应在 ASGI 调用期间借用同一个运行时。
+    request.state.request_id = body.request_id
+    runtime = _runtime(request)
+    return StreamResponse(runtime, session_id, body, require_search=runtime.require_search)
 
 
 @router.get(_ONE + "/requests/{request_id}")

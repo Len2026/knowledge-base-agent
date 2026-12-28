@@ -207,6 +207,11 @@ class KnowledgeAgent:
             executor,
         )
 
+    @property
+    def require_search(self) -> bool:
+        """只读公开装配时的检索策略，供响应编码器核对本轮事件。"""
+        return self._retrieval is not None and self._retrieval.require_search
+
     async def run(
         self,
         context: AgentContext,

@@ -282,9 +282,23 @@ async def test_processing_and_failed_status_never_show_half_messages(lab: _Lab) 
 
 
 @_case
-async def test_only_eight_operations_and_no_documentation_or_redirects(lab: _Lab) -> None:
+async def test_only_nine_operations_and_no_documentation_or_redirects(lab: _Lab) -> None:
     paths = lab.app.openapi()["paths"]
-    assert sum(len(methods) for methods in paths.values()) == 8
+    session = ROOT + "/{session_id}"
+    messages = session + "/messages"
+    assert {(method, path) for path, methods in paths.items() for method in methods} == {
+        ("get", "/health/live"),
+        ("get", "/health/ready"),
+        ("post", ROOT),
+        ("get", ROOT),
+        ("get", session),
+        ("get", messages),
+        ("post", messages),
+        ("post", messages + "/stream"),
+        ("get", session + "/requests/{request_id}"),
+    }
+    content = paths[messages + "/stream"]["post"]["responses"]["200"]["content"]
+    assert set(content) == {"text/event-stream"}
     for url in ("/docs", "/redoc", "/openapi.json", ROOT + "/", "/api/v1/other"):
         _error(await lab.client.get(url), 404, "NOT_FOUND")
     _error(await lab.client.delete(lab.one), 405, "METHOD_NOT_ALLOWED")
