@@ -315,7 +315,7 @@ Invoke-RestMethod "$root/$sid/messages" -NoProxy
 
 Only after approving disclosure of questions, selected history and evidence, stop the original process and start `uv run --locked --offline python -B -m scripts.serve_api --allow-remote-context`. Each message POST also requires the JSON boolean `allow_remote_context=true`. Disable external tracing. Check for ready 200 after configuring the LLM, Milvus, BGE, the user's active index, a matching `agent-calibration.json` and `RETRIEVAL_MIN_SCORE`. Restart after an observed index change, even after rollback. Use the approved Stage 7.1 package and its threshold for the personal database.
 
-### Eight HTTP operations
+### Nine HTTP operations including Stage 7.2
 
 `S` stands for `/api/v1/sessions`. POST accepts JSON objects and rejects unknown fields, duplicate keys and client-supplied users, history or models. Use canonical lowercase hyphenated UUIDv4 IDs. Timestamps are UTC with millisecond storage precision.
 
@@ -327,6 +327,7 @@ Only after approving disclosure of questions, selected history and evidence, sto
 | `GET S` | `limit` defaults to 20, range 1–100. Newest sessions first. Pass `next_cursor` unchanged as `cursor` |
 | `GET S/{session_id}` | Returns `session_id`, `title` and `created_at` |
 | `POST S/{session_id}/messages` | Send `request_id`, `query` of 1–2000 trimmed characters and `allow_remote_context`. Success 200 |
+| `POST S/{session_id}/messages/stream` | Same request and idempotency key as above. Returns SSE after admission. See Stage 7.2 |
 | `GET S/{session_id}/messages` | `limit_turns` defaults to 20, range 1–50. Complete turns in ascending order within a page. Pass `next_before_turn` as `before_turn` for older turns |
 | `GET S/{session_id}/requests/{request_id}` | Returns `status`, turn number, request ID and a successful `result` or failure `error_code` |
 
@@ -488,6 +489,49 @@ uv run --locked --offline python -B -m scripts.index_documents --profile busines
 
 Check status, replay the previous question set and restart. Business documents, sessions and stored citation snapshots remain intact. A stale command cannot reverse the rollback. For exit code 4, an uncertain write or an interruption, stop writes and inspect status, manifests and resource ownership. Avoid blind retries, forced lock removal, collection deletion and manual pointer edits. For API action `check_request`, look up the original request ID first. For `check_service`, inspect readiness and configuration.
 
+## Stage 7.2 · SSE chat
+
+Send the same JSON as a regular message to `POST /api/v1/sessions/{session_id}/messages/stream`. Use a streaming POST client such as fetch with automatic retries disabled. Keep the original `request_id`, `query` and explicit `allow_remote_context=true` in the request body. Keep questions out of URLs. New inference also requires server consent. Live personal questions require separate approval. The original `/messages` returns JSON even with an SSE Accept header.
+
+Check HTTP status and Content-Type first. Errors before admission use the existing JSON status and body. Accepted responses use 200, `text/event-stream; charset=utf-8` and `Cache-Control: no-store`. Decode UTF-8 incrementally across transport chunks. Split on blank lines and parse event and single-line JSON data. Each event carries `v=1`, `session_id`, `request_id` and a consecutive `seq` starting at 1. Ignore idle `: ping` comments every 15 seconds. They have no sequence number.
+
+| Path | Events and client actions |
+|---|---|
+| New turn | `start` gives turn_no and replayed=false. A real search emits `tool_start` and on success `tool_end` with outcome hits or no_evidence. A failed tool may have no end event |
+| Answer | `delta.text` follows whole-answer citation validation, confirmed atomic commit and pre-encoding. Concatenate in order, preserving whitespace. Each piece holds at most 128 Unicode code points and keeps citations intact. Replace the view with `completed.result` and read sources there |
+| Replay | Both endpoints share the same session, key and normalized query. Request consent still applies. Expect `Idempotent-Replayed: true`, only `start` with replayed=true and `completed` with the original source snapshot |
+| In-stream failure | `error` carries http_status and an error object. Follow next_action. Failed validation or uncertain commit emits no answer text. A broken connection may have no terminal event |
+
+V2 requires a fresh search on each new turn. Hits require valid current citations. Insufficient evidence yields the fixed abstention with empty sources. Legacy policy may allow direct replies. The provider still generates a complete answer. Both endpoints share one in-flight turn per session, two slots across sessions and a 180-second turn budget. Sends have a 10-second limit and post-commit delivery has a 30-second budget.
+
+**After disconnect, check the original request first.** Cancellation before commit is best effort. Claimed cancellations normally become FAILED / INTERRUPTED. In-flight writes are protected and disconnect after commit only stops delivery. Use `GET /api/v1/sessions/{session_id}/requests/{request_id}`. Back off and poll PROCESSING, replace partial text with the full result for COMPLETED, and use a fresh key after investigating FAILED. For REQUEST_NOT_FOUND, verify the session and recheck after backoff before retrying the same key and query. Last-Event-ID cannot resume a stream.
+
+### Manual isolated acceptance
+
+Run separately with the acceptance VM available. A read-only check precedes synthetic writes and index checks in the fixed acceptance database. A random user, ephemeral loopback port and process token isolate the test. Verify early progress during blocked search, request state after disconnect, paired history and replay through both endpoints after restart. The mode rejects eval, provider and remote authorization flags and uses no live model. Expect four true flags and agent_calls=2.
+
+```powershell
+& {
+    $ErrorActionPreference = 'Stop'
+    $PSNativeCommandUseErrorActionPreference = $true
+    $oldDatabase = $env:MONGODB_DATABASE
+    try {
+        $env:MONGODB_DATABASE = 'knowledge_base_agent_stage6_accept'
+        uv run --locked --offline python -B -m scripts.check_chat_api --profile acceptance --check
+        uv run --locked --offline python -B -m scripts.check_chat_api --profile acceptance --mongo-sse
+    } finally {
+        $env:MONGODB_DATABASE = $oldDatabase
+    }
+}
+```
+
+The SSE suite has 80 cases. The Stage 7.2 default target is **1129 passed, 2 deselected, 0 skipped** (1049 + 80). The full run requires MongoDB and Milvus connectivity and permission to create same-volume hard links.
+
+```powershell
+uv run --locked --offline python -B -m pytest test/test_sse_protocol.py test/test_sse_service.py test/test_sse_retrieval.py test/test_sse_lifecycle.py test/test_sse_api.py test/test_stage7_sse_integration.py -q -rs --tb=short
+uv run --locked --offline python -B -m pytest -q -rs --tb=short
+```
+
 ## LLM Verification
 
 Initialization check without sending a live model request:
@@ -614,7 +658,7 @@ The default test suite does not access live LLM APIs. Some dependency verificati
 
 In PowerShell 7, put temporary files and uv, pytest, Ruff, mypy and Torch caches in a writable E-drive directory outside the repository. Windows must allow hard links on the same volume. The original 66 Stage 7.1 cases include eight integration cases and six tokenizer regressions. Eight new retrieval policy cases bring the group to 74. Integration uses synthetic documents, temporary indexes, in-process ASGI, the real Agent graph and mocked SDK responses.
 
-The post-fix target is **1049 passed, 2 deselected, 0 skipped** (1041 from Stage 7.1 plus eight). First check that both MongoDB ping and Milvus collection listing pass on the VM. The default suite deselects two slow local-model tests. Live inference requires separate approval. Record actual counts and reasons for any failures or skips.
+The Stage 7.1 post-fix target was **1049 passed, 2 deselected, 0 skipped** (1041 from Stage 7.1 plus eight). First check that both MongoDB ping and Milvus collection listing pass on the VM. The default suite deselects two slow local-model tests. Live inference requires separate approval. Record actual counts and reasons for any failures or skips.
 
 ```powershell
 uv run --locked --offline pytest test/test_personal_search_policy.py -v -rs --tb=short
@@ -640,7 +684,7 @@ uv run --locked --offline mypy --platform win32 .
 git diff --check
 ```
 
-Stage 6 closed with 975 passed and 2 deselected (823 + 152). Use Stage 7.1 for the current target.
+Stage 6 closed with 975 passed and 2 deselected (823 + 152). Use Stage 7.2 for the current target.
 
 ```powershell
 uv run --locked --offline pytest test/test_dependencies.py -k 'mongodb_ping or milvus_list_collections' -v -rs
@@ -649,7 +693,7 @@ uv run --locked --offline pytest -q -rs --tb=short
 
 ### Stage 5B acceptance baseline
 
-At Stage 5B closeout there were 16 integration cases, 44 across three stages and 160 in Stage 5B. The default run recorded 823 passed and 2 deselected. The following commands are historical. Use Stage 7.1 for the current target. Run slow tests separately when local model loading is intended.
+At Stage 5B closeout there were 16 integration cases, 44 across three stages and 160 in Stage 5B. The default run recorded 823 passed and 2 deselected. The following commands are historical. Use Stage 7.2 for the current target. Run slow tests separately when local model loading is intended.
 
 ```powershell
 uv run --locked --offline pytest test/test_stage5b_integration.py -v
@@ -705,7 +749,8 @@ uv pip check
 | 5A | Document ingestion | Completed |
 | 5B | Knowledge retrieval and citations | Completed |
 | 6 | Local API and persistent sessions | Completed |
-| 7.1 | Personal knowledge base publication and calibration | Implemented, pending review |
+| 7.1 | Personal knowledge base publication and calibration | Completed |
+| 7.2 | SSE chat and disconnect recovery | Implemented, pending review |
 
 ## Current Limitations
 
@@ -713,7 +758,7 @@ uv pip check
 - KnowledgeAgent currently provides only an asynchronous execution entry point.
 - SQLite checkpointing is planned for P1. In-graph execution cannot yet resume.
 - One fixed user and one local worker. Each release needs local calibration and approval. Qinghe results apply only to its own dataset.
-- Only a loopback, non-streaming API is available. Multi-user authentication, SSE and multiple agents are out of scope.
+- The API serves JSON and SSE on loopback only. Multi-user authentication and multiple agents are out of scope.
 - The project is under active development and has no formal release yet.
 
 ## Development Milestones

@@ -315,7 +315,7 @@ Invoke-RestMethod "$root/$sid/messages" -NoProxy
 
 只有允许发送问题、选中的历史和检索片段时，才在停止原进程后用 `uv run --locked --offline python -B -m scripts.serve_api --allow-remote-context` 启动。仍需每次 POST 提问时显式提供 JSON 布尔值 `allow_remote_context=true`。关闭外部跟踪。配置 LLM、Milvus、BGE、本用户活动索引、匹配的 `agent-calibration.json` 和 `RETRIEVAL_MIN_SCORE` 后再核对 ready 200。观察到切版时需重启装配，即使已回滚。个人库使用阶段 7.1 审批的发布包及其阈值。
 
-### 8 个 HTTP 接口
+### 9 个 HTTP 接口（含阶段 7.2）
 
 下表中 `S` 代表 `/api/v1/sessions`。POST 只接受 JSON 对象，拒绝未声明字段、重复键和客户端指定的用户、历史或模型。ID 使用标准小写连字符 UUIDv4，时间为 UTC，按毫秒存储。
 
@@ -327,6 +327,7 @@ Invoke-RestMethod "$root/$sid/messages" -NoProxy
 | `GET S` | `limit` 默认 20，范围 1–100。按创建时间倒序，下一页原样传回 `cursor=next_cursor` |
 | `GET S/{session_id}` | 返回 `session_id`、`title` 和 `created_at` |
 | `POST S/{session_id}/messages` | 提交 `request_id`、`query`、`allow_remote_context`，去空白后 1–2000 字符，成功 200 |
+| `POST S/{session_id}/messages/stream` | 与上一行共用输入和幂等键，受理后返回 SSE，见阶段 7.2 |
 | `GET S/{session_id}/messages` | `limit_turns` 默认 20，范围 1–50。只返回完整轮，页内升序。用 `before_turn=next_before_turn` 向前翻页 |
 | `GET S/{session_id}/requests/{request_id}` | 返回 `status`、轮号、请求 ID，以及成功的 `result` 或失败的 `error_code` |
 
@@ -488,6 +489,49 @@ uv run --locked --offline python -B -m scripts.index_documents --profile busines
 
 回滚后再查状态，按前版题集复测并重启。业务文档、会话和历史来源快照保留。旧命令不能反向重放。遇到退出码 4、写结果未知或中断，停止写操作，先查状态、清单与资源归属。禁止盲目重试、强制删锁、清理集合或手改指针。API 返回 `check_request` 时先按原请求 ID 查状态，返回 `check_service` 时先查就绪和配置。
 
+## 阶段 7.2 · SSE 问答
+
+向 `POST /api/v1/sessions/{session_id}/messages/stream` 发送与普通问答相同的 JSON。用支持 POST 的流式客户端（如 fetch）读取，禁用自动重发。请求体中保留原 `request_id`、`query` 和显式 `allow_remote_context=true`，不向 URL 拼接问题。新推理另需服务端授权。真实个人库问答须单独获准。原 `/messages` 即使带 SSE Accept 头也仍返回 JSON。
+
+先检查 HTTP 状态与 Content-Type。受理前错误沿用 JSON 和原状态码。受理成功返回 200、`text/event-stream; charset=utf-8`、`Cache-Control: no-store`。对字节流增量解码，按空行分帧，解析 event 和单行 JSON data。每帧含 `v=1`、`session_id`、`request_id`、从 1 连续递增的 `seq`。空闲时每 15 秒的 `: ping` 注释不计序号。不要把网络分包当成事件。
+
+| 路径 | 事件与处理 |
+|---|---|
+| 新轮次 | `start` 给出 turn_no 和 replayed=false。真实检索开始发 `tool_start`，成功返回发 `tool_end`，outcome 为 hits 或 no_evidence。工具失败可能没有结束事件 |
+| 正文 | 整答引用校验、原子提交确认和成功帧预编码后才发 `delta.text`。每片最多 128 个 Unicode 码点，保留空白和完整引用。按序拼接。用 `completed.result` 完整替换显示并读取 sources |
+| 回放 | 同会话同键同题可跨入口回放。请求仍需授权。返回 `Idempotent-Replayed: true`，只发 `start`（replayed=true）和 `completed`，保留旧来源快照 |
+| 流内失败 | 发送 `error`，含 http_status 和 error 对象，按 next_action 处理。校验或提交确认失败时没有正文。传输中断可能没有终态 |
+
+V2 每个新轮次必须重新检索。命中须校验本轮引用，证据不足时固定拒答并返回空来源。保留旧版允许直答的策略。模型仍整答生成。两个入口共享单飞、跨会话两席和 180 秒预算。单次发送限 10 秒，提交后交付限 30 秒。
+
+**断线先查原请求。** 提交前尽力取消，已占位的取消通常记录为 FAILED / INTERRUPTED。提交中保护写入，提交后断线只中断交付。用 `GET /api/v1/sessions/{session_id}/requests/{request_id}` 重查。PROCESSING 退避再查，COMPLETED 用完整 result 覆盖，FAILED 排查后换新键。若为 REQUEST_NOT_FOUND，先核对会话并退避复查，再用原键原题重试。无 Last-Event-ID 续传。避免把回放追加到残缺文本。
+
+### 手动隔离验收
+
+仅在验收虚拟机可用时单独执行。先只读预检，后一步在固定验收库写合成轮次并检查索引。脚本用随机用户、临时回环端口和进程令牌，验证检索阻塞时已收到进度、截流后原键状态、无半轮和重启双入口回放。拒绝 eval、provider 与外发授权选项，不调用真实模型。成功摘要应有四个 true 和 agent_calls=2。
+
+```powershell
+& {
+    $ErrorActionPreference = 'Stop'
+    $PSNativeCommandUseErrorActionPreference = $true
+    $oldDatabase = $env:MONGODB_DATABASE
+    try {
+        $env:MONGODB_DATABASE = 'knowledge_base_agent_stage6_accept'
+        uv run --locked --offline python -B -m scripts.check_chat_api --profile acceptance --check
+        uv run --locked --offline python -B -m scripts.check_chat_api --profile acceptance --mongo-sse
+    } finally {
+        $env:MONGODB_DATABASE = $oldDatabase
+    }
+}
+```
+
+专项累计 80 项。阶段 7.2 默认全量目标为 **1129 passed、2 deselected、0 skipped**（1049 + 80）。默认全量需 MongoDB、Milvus 连通和同卷硬链接权限。
+
+```powershell
+uv run --locked --offline python -B -m pytest test/test_sse_protocol.py test/test_sse_service.py test/test_sse_retrieval.py test/test_sse_lifecycle.py test/test_sse_api.py test/test_stage7_sse_integration.py -q -rs --tb=short
+uv run --locked --offline python -B -m pytest -q -rs --tb=short
+```
+
 ## LLM 调用验证
 
 默认初始化检查，不发送真实模型请求：
@@ -614,7 +658,7 @@ uv run pytest -v
 
 PowerShell 7 下，先把临时目录与 uv、pytest、Ruff、mypy、Torch 缓存放在仓库外的 E 盘可写目录。Windows 需允许同卷硬链接。7.1 原有 66 项含 8 项个人库集成和 6 项分词回归。新增 8 项检索策略测试后共 74 项。集成使用合成资料、临时索引、进程内 ASGI、真实 Agent 图和模拟 SDK 响应。
 
-修复后的全量目标为 **1049 passed、2 deselected、0 skipped**（阶段 7.1 基线 1041 + 8）。先确认虚拟机 MongoDB ping 和 Milvus 列集合两项均通过。全量默认排除两项 slow 本地模型测试，未授权的真实问答不在验收内。若有失败或跳过，保留实际计数与原因。
+阶段 7.1 修复时的全量目标为 **1049 passed、2 deselected、0 skipped**（阶段 7.1 基线 1041 + 8）。先确认虚拟机 MongoDB ping 和 Milvus 列集合两项均通过。全量默认排除两项 slow 本地模型测试，未授权的真实问答不在验收内。若有失败或跳过，保留实际计数与原因。
 
 ```powershell
 uv run --locked --offline pytest test/test_personal_search_policy.py -v -rs --tb=short
@@ -640,7 +684,7 @@ uv run --locked --offline mypy --platform win32 .
 git diff --check
 ```
 
-阶段 6 收尾记录为 975 passed、2 deselected（823 + 152）。当前目标见阶段 7.1。
+阶段 6 收尾记录为 975 passed、2 deselected（823 + 152）。当前目标见阶段 7.2。
 
 ```powershell
 uv run --locked --offline pytest test/test_dependencies.py -k 'mongodb_ping or milvus_list_collections' -v -rs
@@ -649,7 +693,7 @@ uv run --locked --offline pytest -q -rs --tb=short
 
 ### 阶段 5B 历史验收基线
 
-阶段 5B 收尾时集成 16 项，三阶段联合 44 项，5B 累计 160 项。当时默认回归为 823 passed、2 deselected。以下为历史命令，当前全量目标见阶段 7.1。慢测会加载真实本地模型，按需单独执行。
+阶段 5B 收尾时集成 16 项，三阶段联合 44 项，5B 累计 160 项。当时默认回归为 823 passed、2 deselected。以下为历史命令，当前全量目标见阶段 7.2。慢测会加载真实本地模型，按需单独执行。
 
 ```powershell
 uv run --locked --offline pytest test/test_stage5b_integration.py -v
@@ -705,7 +749,8 @@ uv pip check
 | 5A | 文档导入 | 已完成 |
 | 5B | 知识库检索与来源引用 | 已完成 |
 | 6 | 本机 API 与业务会话 | 已完成 |
-| 7.1 | 个人知识库发布与校准 | 已实现，待审查 |
+| 7.1 | 个人知识库发布与校准 | 已完成 |
+| 7.2 | SSE 问答与断线恢复 | 已实现，待审查 |
 
 ## 当前限制
 
@@ -713,7 +758,7 @@ uv pip check
 - KnowledgeAgent 当前只提供异步执行入口。
 - SQLite Checkpointer 计划在 P1 接入，本阶段不恢复图内执行位置。
 - 单机固定用户、单 worker。个人库每次发布均需独立校准和审批。青禾评测结果仅适用于对应数据集。
-- 仅提供回环非流式 API。暂不支持多用户认证、SSE 或多 Agent。
+- 仅提供回环 JSON 和 SSE API。暂不支持多用户认证或多 Agent。
 - 项目处于开发阶段，暂未发布正式 Release。
 
 ## 开发里程碑

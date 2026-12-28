@@ -1,4 +1,4 @@
-"""阶段 6 验收。仅在隔离会话库写入合成轮次，不创建评测索引或覆盖原始资料。"""
+"""阶段 6 / 7.2 验收。仅在隔离会话库写入合成轮次，不创建评测索引或覆盖原始资料。"""
 
 import argparse
 import asyncio
@@ -7,7 +7,7 @@ import os
 import secrets
 import socket
 import sys
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC
 from typing import Any
@@ -23,6 +23,7 @@ from starlette.datastructures import Headers
 from starlette.responses import Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from knowledge_base_agent.agent.progress import SearchStep, report_search
 from knowledge_base_agent.agent.prompts import INSUFFICIENT
 from knowledge_base_agent.agent.protocol import (
     AgentContext,
@@ -73,7 +74,7 @@ def parse(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = SafeParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--profile", required=True, choices=("acceptance", "eval"))
     modes = parser.add_mutually_exclusive_group(required=True)
-    for mode in ("check", "mongo-http", "agent"):
+    for mode in ("check", "mongo-http", "mongo-sse", "agent"):
         modes.add_argument("--" + mode, dest="mode", action="store_const", const=mode)
     parser.add_argument("--provider", choices=("deepseek", "qwen"))
     parser.add_argument("--allow-remote-context", action="store_true")
@@ -88,7 +89,7 @@ def parse(argv: Sequence[str] | None) -> argparse.Namespace:
     elif (
         args.provider
         or args.allow_remote_context
-        or (args.mode == "mongo-http" and args.profile != "acceptance")
+        or (args.mode in {"mongo-http", "mongo-sse"} and args.profile != "acceptance")
     ):
         parser.error("mode")
     return args
@@ -381,6 +382,153 @@ async def _acceptance(client: Client, repo: MongoConversationRepository, user: s
     )
 
 
+class _StreamProbe:
+    """合成检索屏障由客户端读到第二帧才解除。第二轮保持阻塞直至断线。"""
+
+    def __init__(self) -> None:
+        self.release = asyncio.Event()
+        self.calls = 0
+
+    async def run(self, context: AgentContext) -> AgentResult:
+        self.calls += 1
+        report_search(SearchStep.START)
+        await asyncio.wait_for(self.release.wait(), 20)
+        report_search(SearchStep.NO_EVIDENCE)
+        return AgentResult(
+            session_id=context.session_id,
+            request_id=context.request_id,
+            answer=INSUFFICIENT,
+            sources=[],
+        )
+
+
+async def _frames(
+    response: httpx.Response, sid: str, rid: str
+) -> AsyncGenerator[tuple[str, Row], None]:
+    """按空行而非 TCP 分包解析 v1。先拼字节，避免拆开 UTF-8 码点。"""
+    _require(
+        response.status_code == 200
+        and response.headers.get("content-type") == "text/event-stream; charset=utf-8"
+        and response.headers.get("cache-control") == "no-store"
+        and "content-length" not in response.headers,
+        "SSE_HEADERS",
+    )
+    pending = b""
+    seq = 0
+    async for block in response.aiter_bytes():
+        pending += block
+        while b"\n\n" in pending:
+            raw, pending = pending.split(b"\n\n", 1)
+            if raw == b": ping":
+                continue
+            lines = raw.split(b"\n")
+            _require(
+                len(lines) == 2
+                and lines[0].startswith(b"event: ")
+                and lines[1].startswith(b"data: "),
+                "SSE_FORMAT",
+            )
+            try:
+                name = lines[0][7:].decode("ascii")
+                data = json.loads(lines[1][6:].decode("utf-8"))
+            except ValueError:
+                raise _Failed("SSE_FORMAT") from None
+            seq += 1
+            _require(
+                isinstance(data, dict)
+                and data.get("v") == 1
+                and data.get("seq") == seq
+                and data.get("session_id") == sid
+                and data.get("request_id") == rid,
+                "SSE_IDENTITY",
+            )
+            yield name, data
+        _require(len(pending) <= 65536, "SSE_FORMAT")
+    _require(not pending, "SSE_TRUNCATED")
+
+
+async def _sse_acceptance(client: Client, repo: MongoConversationRepository, user: str) -> Row:
+    probe = _StreamProbe()
+    service = ChatService(repo, user_id=user, agent=probe, preflight=_ok)
+    first = _question("合成进度")
+    second = _question("合成断线")
+    async with _http(ChatRuntime(service, client, _ok, None)) as http:
+        _expect(await http.get("/health/ready"))
+        sid = await _session(http)
+        base = f"{ROOT}/{sid}"
+        url = base + "/messages/stream"
+        for body in (first, second):
+            rid = body["request_id"]
+            probe.release.clear()
+            async with asyncio.timeout(15), http.stream("POST", url, json=body) as response:
+                frames = _frames(response, sid, rid)
+                start, head = await anext(frames)
+                tool, step = await anext(frames)
+                _require(
+                    start == "start"
+                    and head["replayed"] is False
+                    and tool == "tool_start"
+                    and step["name"] == "knowledge_search",
+                    "SSE_PREFIX",
+                )
+                state = _expect(await http.get(f"{base}/requests/{rid}"))
+                _require(state["status"] == "PROCESSING" and state["result"] is None, "SSE_PENDING")
+                if body is second:
+                    await frames.aclose()
+                    break
+                probe.release.set()
+                tail = [pair async for pair in frames]
+                _require(
+                    [n for n, _ in tail] == ["tool_end", "delta", "completed"]
+                    and tail[0][1]["outcome"] == "no_evidence",
+                    "SSE_SEQUENCE",
+                )
+                result = tail[-1][1]["result"]
+                _require(
+                    result["answer"] == tail[1][1]["text"] == INSUFFICIENT
+                    and result["sources"] == [],
+                    "SSE_RESULT",
+                )
+        async with asyncio.timeout(10):
+            while True:
+                state = _expect(await http.get(f"{base}/requests/{second['request_id']}"))
+                if state["status"] != "PROCESSING":
+                    break
+                await asyncio.sleep(0.05)
+        _require(
+            state["status"] == "FAILED"
+            and state["error_code"] == "INTERRUPTED"
+            and state["result"] is None
+            and probe.calls == 2,
+            "SSE_DISCONNECT",
+        )
+        _expect(await http.post(url, json=second), 409, "REQUEST_FAILED")
+
+    reopened = MongoConversationRepository(client, CHAT_ACCEPT_DB, user_id=user)
+    local = ChatRuntime(ChatService(reopened, user_id=user), client, None, "REMOTE_CONTEXT_DENIED")
+    async with _http(local) as http:
+        await _replay(http, sid, first, result)
+        items = _expect(await http.get(base + "/messages"))["items"]
+        _require(
+            len(items) == 2
+            and items[-1]["message_id"] == result["assistant_message_id"]
+            and items[-1]["content"] == result["answer"],
+            "SSE_HISTORY",
+        )
+        async with asyncio.timeout(15), http.stream("POST", url, json=first) as response:
+            replay = [pair async for pair in _frames(response, sid, first["request_id"])]
+            _require(
+                response.headers.get("idempotent-replayed") == "true"
+                and [n for n, _ in replay] == ["start", "completed"]
+                and replay[0][1]["replayed"] is True
+                and replay[1][1]["result"] == result,
+                "SSE_REPLAY",
+            )
+    return dict(
+        early_progress=True, disconnect=True, restart=True, replay=True, agent_calls=probe.calls
+    )
+
+
 class _CheckedAgent:
     """只有当前合成请求和已校验的合成历史可以送入 Agent。回放误执行也会被拦住。"""
 
@@ -516,6 +664,10 @@ def _execute(args: argparse.Namespace, report: Row) -> None:
                 user = "stage67_" + uuid4().hex
                 repo = _repository(client, user)
                 report.update(asyncio.run(_acceptance(client, repo, user)))
+            elif args.mode == "mongo-sse":
+                user = "stage72_" + uuid4().hex
+                repo = _repository(client, user)
+                report.update(asyncio.run(_sse_acceptance(client, repo, user)))
             return
         with evaluation.open_readonly(cfg, check_only=args.mode == "check") as bundle:
             report.update(
