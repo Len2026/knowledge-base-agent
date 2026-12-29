@@ -10,8 +10,11 @@ from langchain_core.tools import BaseTool, ToolException
 from pydantic import ValidationError
 
 from knowledge_base_agent.core.exceptions import ToolError
+from knowledge_base_agent.integrations.web_search.port import WEB_TOOL
 from knowledge_base_agent.tools.evidence import SEARCH_TOOL, EvidenceArtifact, SearchEvidence
 from knowledge_base_agent.tools.registry import ToolRegistry
+from knowledge_base_agent.tools.web_evidence import WebEvidenceArtifact, WebSearchEvidence
+from knowledge_base_agent.tools.web_search import check_tool_scope, execute_web
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +85,19 @@ class ToolExecutor:
 
         name, args, call_id = self._validate_tool_call(tool_call)
 
+        if name == WEB_TOOL and (
+            type(tool_call) is not dict
+            or type(args) is not dict
+            or args
+            or type(name) is not str
+            or type(call_id) is not str
+            or set(tool_call) - {"name", "id", "args", "type"}
+        ):
+            raise ToolError("网页工具只接受空对象", code="INVALID_TOOL_ARGUMENTS")
+        check_tool_scope(name, evidence_run.get())
         tool = self._registry.get(name)
+        if tool.name != name:
+            raise ToolError("工具与注册名不符", code="INVALID_TOOL_CALL")
 
         # 拦截伪造的嵌套 ToolCall，避免框架先拆包再进行参数校验。
         if name == SEARCH_TOOL and set(args) - {"query", "top_k"}:
@@ -99,6 +114,9 @@ class ToolExecutor:
 
         if isinstance(result, ToolMessage):
             raise TypeError("工具不得直接返回 ToolMessage")
+
+        if name == WEB_TOOL or isinstance(result, (WebSearchEvidence, WebEvidenceArtifact)):
+            raise ToolError("网页证据只能由本轮异步工具封装", code="INVALID_TOOL_RESULT")
 
         if name == SEARCH_TOOL or isinstance(result, (SearchEvidence, EvidenceArtifact)):
             if name != SEARCH_TOOL or type(result) is not SearchEvidence or not result.valid():
@@ -148,6 +166,8 @@ class ToolExecutor:
         start = perf_counter()
 
         try:
+            if tool.name == WEB_TOOL:
+                raise ToolError("网页工具仅支持异步", code="INVALID_TOOL_CALL")
             result = tool.invoke(args)
 
         except ValidationError as exc:
@@ -230,6 +250,8 @@ class ToolExecutor:
         start = perf_counter()
 
         try:
+            if tool.name == WEB_TOOL:
+                return await execute_web(tool, evidence_run.get(), call_id)
             result = await tool.ainvoke(args)
 
         except ValidationError as exc:

@@ -38,6 +38,7 @@ The project follows an incremental development approach, starting with applicati
 - [x] Local FastAPI, persistent sessions and messages, idempotent replay and interrupted-turn recovery
 - [x] Controlled business builds, private evidence anchors, immutable calibration packages and atomic switching
 - [x] SSE and optional SQLite graph checkpoints
+- [x] Browser workspace with per-request consent, source inspection and status recovery
 - [x] Automated testing and code quality checks
 
 ## Technology Stack
@@ -578,6 +579,28 @@ try {
 }
 ```
 
+## Frontend workspace
+
+![Knowledge Agent session list, conversation and source panel](docs/images/frontend-workspace.png)
+
+Manage conversations, follow retrieval progress and select a citation such as `[S1]` to inspect its source and line range. The server validates and saves the complete answer before streaming chunks. After a disconnect, the UI checks the original request without resubmitting it.
+
+Open two PowerShell terminals at the repository root. Configure MongoDB as described in Stage 6. Start the API in the first terminal. Its default mode supports browsing saved sessions without calling a remote model.
+
+```powershell
+uv run --locked --offline python -B -m scripts.serve_api
+```
+
+Use Node.js 24 and npm 11 in the second terminal. Run `npm ci` on first use and after lockfile changes.
+
+```powershell
+Set-Location -LiteralPath .\frontend
+npm ci --no-audit --no-fund
+npm run dev
+```
+
+Open the [local workspace](http://127.0.0.1:5173). Vite forwards selected routes to `127.0.0.1:8000`. Keep both services on loopback and store credentials on the backend. Live questions require the Stage 6 startup permission and confirmation for each transfer of the question, necessary history and excerpts. For a synthetic demo on port 5186, follow the [frontend guide](frontend/README.md).
+
 ## LLM Verification
 
 Initialization check without sending a live model request:
@@ -796,7 +819,9 @@ uv pip check
 | 5B | Knowledge retrieval and citations | Completed |
 | 6 | Local API and persistent sessions | Completed |
 | 7.1 | Personal knowledge base publication and calibration | Completed |
-| 7.2 | SSE chat and disconnect recovery | Implemented, pending review |
+| 7.2 | SSE chat and disconnect recovery | Completed |
+| 7.3 | SQLite graph checkpoints | Completed |
+| Frontend MVP | Local browser workspace | Completed |
 
 ## Current Limitations
 

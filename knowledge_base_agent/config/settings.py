@@ -58,6 +58,12 @@ class QwenSettings(BaseConfig):
     base_url: str = ""
 
 
+class TavilySettings(BaseConfig):
+    """密钥只在显式装配网页搜索时使用。"""
+
+    api_key: SecretStr = Field(default=SecretStr(""), repr=False, exclude=True)
+
+
 class MongoSettings(BaseConfig):
     """MongoDB 业务数据库配置。"""
 
@@ -113,6 +119,7 @@ class Settings(BaseConfig):
     llm: LLMSettings = Field(default_factory=LLMSettings)
     deepseek: DeepSeekSettings = Field(default_factory=DeepSeekSettings)
     qwen: QwenSettings = Field(default_factory=QwenSettings)
+    tavily: TavilySettings = Field(default_factory=TavilySettings)
     mongo: MongoSettings = Field(default_factory=MongoSettings)
     milvus: MilvusSettings = Field(default_factory=MilvusSettings)
     retrieval: RetrievalSettings = Field(default_factory=RetrievalSettings)
@@ -169,6 +176,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
                     "model": values.get("QWEN_MODEL", ""),
                     "base_url": values.get("DASHSCOPE_BASE_URL", ""),
                 },
+                "tavily": {"api_key": values.get("TAVILY_API_KEY", "")},
                 "mongo": {
                     "uri": values.get("MONGODB_URI", ""),
                     "database": values.get(
