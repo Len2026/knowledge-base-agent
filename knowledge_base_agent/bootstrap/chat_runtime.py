@@ -21,6 +21,8 @@ from knowledge_base_agent.bootstrap.retrieval_agent import (
     open_search_service,
     retrieval_agent,
 )
+from knowledge_base_agent.checkpoints.maintenance import startup_cleanup
+from knowledge_base_agent.checkpoints.scope import Unavailable
 from knowledge_base_agent.config.settings import Settings
 from knowledge_base_agent.conversations.repository import MongoConversationRepository
 from knowledge_base_agent.conversations.service import ChatService, _protected
@@ -41,6 +43,7 @@ _Check = Callable[[], Awaitable[None]]
 
 # 只有已知的问答依赖问题允许以仅会话模式启动。未知错误必须回滚并向上抛出。
 _UNAVAILABLE = {
+    "CHECKPOINT_UNAVAILABLE",
     "AGENT_TRACING_ENABLED",
     "INVALID_LLM_CONFIG",
     "UNCALIBRATED",
@@ -186,7 +189,9 @@ class ChatRuntime:
             return Readiness(True, True, None)
 
 
-async def _start(stack: AsyncExitStack, cfg: Settings, allowed: bool) -> ChatRuntime:
+async def _start(
+    stack: AsyncExitStack, cfg: Settings, allowed: bool, checkpoint_sqlite: bool = False
+) -> ChatRuntime:
     mongo = ExitStack()
     stack.push_async_callback(asyncio.to_thread, mongo.close)
     storage, client, repo = await asyncio.to_thread(_sessions, mongo, cfg)
@@ -204,9 +209,15 @@ async def _start(stack: AsyncExitStack, cfg: Settings, allowed: bool) -> ChatRun
         try:
             check_tracing()
             service = await asyncio.to_thread(_search, resources, cfg, storage, client)
+            options = {"checkpoint_sqlite": True} if checkpoint_sqlite is True else {}
             agent = await chat.enter_async_context(
-                retrieval_agent(cfg, service, allow_remote_context=True)
+                retrieval_agent(cfg, service, allow_remote_context=True, **options)
             )
+            checkpoint = agent.checkpoint if checkpoint_sqlite is True else None
+            if checkpoint_sqlite is True and checkpoint is None:
+                raise Unavailable()
+            if checkpoint is not None:
+                await startup_cleanup(checkpoint.db, repo)
         except AppError as exc:
             if exc.code not in _UNAVAILABLE:
                 raise
@@ -227,20 +238,29 @@ async def _start(stack: AsyncExitStack, cfg: Settings, allowed: bool) -> ChatRun
                     changed = True
             if changed:
                 raise RetrievalError("活动版本已变化，请重启服务", code="INDEX_ACTIVE_CHANGED")
+            if checkpoint is not None:
+                await checkpoint.db.probe()
 
-        bound = ChatService(repo, user_id=user, agent=agent, preflight=check)
+        async def preflight() -> None:
+            try:
+                await check()
+            except Unavailable:
+                raise ConversationError("问答服务未就绪", code="CHAT_NOT_READY") from None
+
+        bound = ChatService(repo, user_id=user, agent=agent, preflight=preflight)
         stack.push_async_callback(chat.pop_all().aclose)
         return ChatRuntime(bound, client, check, None, require_search=agent.require_search)
 
 
 @asynccontextmanager
 async def open_chat_runtime(
-    settings: Settings, *, allow_remote_context: bool = False
+    settings: Settings, *, allow_remote_context: bool = False, checkpoint_sqlite: bool = False
 ) -> AsyncIterator[ChatRuntime]:
     """在启动或关闭期间收到取消时，仍等待同步资源登记或释放完毕。"""
     stack = AsyncExitStack()
     try:
-        runtime = await _protected(_start(stack, settings, allow_remote_context))
+        options = {"checkpoint_sqlite": True} if checkpoint_sqlite is True else {}
+        runtime = await _protected(_start(stack, settings, allow_remote_context, **options))
         stack.push_async_callback(runtime._idle.wait)
         try:
             yield runtime

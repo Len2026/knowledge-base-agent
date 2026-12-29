@@ -8,6 +8,8 @@ from langgraph.graph.state import CompiledStateGraph
 from knowledge_base_agent.agent.nodes import AgentNodes
 from knowledge_base_agent.agent.routing import route_after_agent
 from knowledge_base_agent.agent.state import AgentState
+from knowledge_base_agent.checkpoints.saver import BoundarySaver
+from knowledge_base_agent.checkpoints.scope import require
 from knowledge_base_agent.llm.client import LLMClient
 from knowledge_base_agent.tools.executor import ToolExecutor
 
@@ -17,13 +19,15 @@ logger = logging.getLogger(__name__)
 def build_agent_graph(
     client: LLMClient,
     executor: ToolExecutor,
+    *,
+    checkpoint: BoundarySaver | None = None,
 ) -> CompiledStateGraph[
     AgentState,
     None,
     AgentState,
     AgentState,
 ]:
-    """构建并编译不带 Checkpointer 的单 Agent 循环工作流。"""
+    """原图只接受业务投影适配器，默认不启用持久化。"""
 
     logger.debug("Agent graph construction started")
 
@@ -46,7 +50,8 @@ def build_agent_graph(
         },
     )
 
-    compiled = builder.compile()
+    require(checkpoint is None or type(checkpoint) is BoundarySaver)
+    compiled = builder.compile() if checkpoint is None else builder.compile(checkpointer=checkpoint)
 
     logger.debug("Agent graph compiled: nodes=2, fixed_edges=2, conditional_routes=2")
 

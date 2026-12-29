@@ -37,6 +37,7 @@ The project follows an incremental development approach, starting with applicati
 - [x] Structured chunking, retrieval, reranking, versioned publication, citations and isolated evaluation
 - [x] Local FastAPI, persistent sessions and messages, idempotent replay and interrupted-turn recovery
 - [x] Controlled business builds, private evidence anchors, immutable calibration packages and atomic switching
+- [x] SSE and optional SQLite graph checkpoints
 - [x] Automated testing and code quality checks
 
 ## Technology Stack
@@ -52,6 +53,7 @@ The project follows an incremental development approach, starting with applicati
 | HTTP clients | httpx, httpx2 |
 | API framework | FastAPI, Uvicorn 0.57.0 |
 | Business database | MongoDB (documents, sessions and chat turns) |
+| Graph checkpoints | langgraph-checkpoint-sqlite 3.2.0, aiosqlite 0.22.1 |
 | Vector database | Milvus 2.5.5 with PyMilvus 3.0.4 |
 | Testing | pytest |
 | Code quality | Ruff, mypy |
@@ -92,7 +94,7 @@ flowchart TD
     C -->|Direct response| E([END])
 ```
 
-`KnowledgeAgent(client, executor)` reuses a compiled graph. `await agent.run(context)` accepts an `AgentContext` and returns an `AgentResult`. The service passes optional `history` into a fresh state for each run. MongoDB holds business history. The graph runs without a checkpointer.
+`KnowledgeAgent(client, executor)` reuses a compiled graph. `await agent.run(context)` accepts an `AgentContext` and returns an `AgentResult`. The service passes optional `history` into a fresh state for each run. MongoDB holds business history. Graph checkpoints are opt-in under 7.3.
 
 | Runtime constraint | Current value |
 |---|---:|
@@ -221,7 +223,7 @@ MongoDB stores business metadata in `documents`, including user, source fingerpr
 - CLI `artifact_path` matches `artifact.manifest_path` in MongoDB and points to `documents/<document_id>/attempts/<attempt_count>/manifest.json`.
 - Manifest V1 describes the source, parser, content, optional structure files and images. `content.md` uses UTF-8 and LF. The `content.format` is `plain_text` for TXT and `markdown` for MD and PDF. Content and asset paths use forward slashes relative to the manifest directory. PDFs may include `content_list.json`, `layout.json` and `images/`.
 
-**`COMPLETED` means only that Stage 5A artifacts are ready. Chunking, embedding, indexing and search are separate Stage 5B operations.** Stage 5B reads only the current attempt referenced by a completed record for the current user. Validate with `LocalStorage.validate_artifacts` and cross-check document ID, user, attempt and source fingerprint. Stop on any inconsistency. Never fall back to scanning historical directories. MongoDB stores only business data in P0. SQLite checkpointing is planned for P1 and MinIO for P2.
+**`COMPLETED` means only that Stage 5A artifacts are ready. Chunking, embedding, indexing and search are separate Stage 5B operations.** Stage 5B reads only the current attempt referenced by a completed record for the current user. Validate with `LocalStorage.validate_artifacts` and cross-check document ID, user, attempt and source fingerprint. Stop on any inconsistency. Never fall back to scanning historical directories. MongoDB stores only business data in P0. SQLite graph checkpoints are optional. MinIO remains planned for P2.
 
 ## Knowledge retrieval and citations (Stage 5B)
 
@@ -344,7 +346,7 @@ A successful response includes `session_id`, `request_id`, `turn_no`, `user_mess
 
 ### Persistence, idempotency and recovery
 
-MongoDB stores business records. A `PROCESSING` claim holds identity and a query digest. `COMPLETED` writes the pair atomically in one document. `FAILED` retains failure metadata and a safe error code without partial messages. `AgentContext.history` takes up to six recent successful pairs and 6000 original characters, stopping at the first pair that does not fit. Old references are stripped and pairs presented chronologically, excluding tools and sources. Each run rebuilds the six-field `AgentState`. SQLite checkpointing is deferred to P1.
+MongoDB stores business records. A `PROCESSING` claim holds identity and a query digest. `COMPLETED` writes the pair atomically in one document. `FAILED` retains failure metadata and a safe error code without partial messages. `AgentContext.history` takes up to six recent successful pairs and 6000 original characters, stopping at the first pair that does not fit. Old references are stripped and pairs presented chronologically, excluding tools and sources. Each run rebuilds the six-field `AgentState`. SQLite graph checkpoints default to off.
 
 One inference can run per session and two across the process, with a 180-second chat budget. Creation keys are scoped to a user and request keys to a user and session. Matching keys and normalized content replay completed results with `Idempotent-Replayed: true` and no new inference. Changed content under the same key returns 409. The server can still complete a disconnected request. Check the original ID first.
 
@@ -530,6 +532,50 @@ The SSE suite has 80 cases. The Stage 7.2 default target is **1129 passed, 2 des
 ```powershell
 uv run --locked --offline python -B -m pytest test/test_sse_protocol.py test/test_sse_service.py test/test_sse_retrieval.py test/test_sse_lifecycle.py test/test_sse_api.py test/test_stage7_sse_integration.py -q -rs --tb=short
 uv run --locked --offline python -B -m pytest -q -rs --tb=short
+```
+
+## 7.3 Optional SQLite graph checkpoints
+
+Off by default. Pass `--checkpoint-sqlite` at single-worker startup. The file opens only after server consent and successful retrieval setup. Each new question still needs separate authorization. One-shot CLI requests, existing evaluation modes and session-only processes leave the business SQLite store closed.
+
+```powershell
+# Inspect options. Run the second command only after authorizing the chat service.
+uv run --locked --offline python -B -m scripts.serve_api --help
+uv run --locked --offline python -B -m scripts.serve_api --allow-remote-context --checkpoint-sqlite
+```
+
+MongoDB owns admission, single-flight enforcement, conflicts, outcomes, history and replay. Each admitted request gets a separate chain derived from the environment, user, session and request. JSON and SSE share that mapping. Each turn loads at most six complete pairs and 6000 characters from Mongo. The limits remain two model calls and one tool call. The graph compiles once and awaits the asynchronous Saver at each boundary with `durability="sync"`. SSE delivers answer text only after citation checks and confirmed Mongo commit.
+
+SQLite holds graph positions, versions, counters and random references. The checkpoint adapter keeps queries, prompts, history, drafts, tool arguments, evidence and error text in memory for the current turn only. Each turn allows 128 references and an estimated 16 MiB. A restart cannot resume generation. Graph END alone does not confirm a Mongo commit. Completed business messages remain in Mongo under the existing contract.
+
+Use a private local directory at `DATA_DIR/checkpoints/business/<environment>/<user_key>/graph-v1.sqlite3`. Keep it out of shared volumes, links, cloud sync and Git. Never copy the database separately from its sidecars or manually delete WAL or SHM. An exclusive lock guards one WAL connection per scope with FULL synchronization and a two-second busy timeout. Combined sizes trigger a warning at 256 MiB and block new runs at 512 MiB. On `CHECKPOINT_UNAVAILABLE`, stop the service for inspection. Completed results remain replayable. An admitted storage failure returns `INTERNAL_ERROR`. Check the original request.
+
+### Disconnects, maintenance and rollback
+
+1. GET `/api/v1/sessions/{session_id}/requests/{request_id}` after disconnect. Read or replay COMPLETED with the same key and question. Retry FAILED with a fresh key. If PROCESSING persists, confirm that the owner stopped, inspect with `scripts.recover_chat` and mark individual abandoned requests INTERRUPTED when appropriate. SQLite cannot change these outcomes.
+2. Stop the service before inspection. The default reads statistics. A targeted query exposes the last saved step and counts. Review invalid chains and orphan writes. Cleanup requires a complete scan of the user's pending turns. Startup and explicit cleanup each remove at most 100 unprotected chains aged at least 24 hours from their last valid UTC snapshot. Deletion does not guarantee physical erasure.
+3. Run cleanup or compaction separately after confirming shutdown. Compaction also requires free space, no pending turns, no invalid chains and no orphan writes. To roll back, restart without the flag. Mongo needs no migration and files can stay in place.
+
+```powershell
+uv run --locked --offline python -B -m scripts.check_chat_checkpoints
+uv run --locked --offline python -B -m scripts.check_chat_checkpoints --session-id $sid --request-id $rid
+# Independent write operations. Choose only when needed.
+uv run --locked --offline python -B -m scripts.check_chat_checkpoints --clean --confirm-stopped
+uv run --locked --offline python -B -m scripts.check_chat_checkpoints --compact --confirm-stopped
+```
+
+### Isolated acceptance
+
+The 80 checkpoint cases bring the default target to 1209 passed and 2 deselected. The full suite requires MongoDB, Milvus and same-volume hard links. Isolated acceptance uses the fixed acceptance Mongo database, a random user, temporary SQLite, a synthetic model and a loopback server. Synthetic Mongo records remain in that database. Provider and remote-context options are rejected.
+
+```powershell
+$oldDatabase = $env:MONGODB_DATABASE
+try {
+    $env:MONGODB_DATABASE = 'knowledge_base_agent_stage6_accept'
+    uv run --locked --offline python -B -m scripts.check_chat_api --profile acceptance --mongo-checkpoint
+} finally {
+    $env:MONGODB_DATABASE = $oldDatabase
+}
 ```
 
 ## LLM Verification
@@ -756,7 +802,7 @@ uv pip check
 
 - P0 currently supports only a single-tool execution loop. Multi-tool collaboration is not implemented.
 - KnowledgeAgent currently provides only an asynchronous execution entry point.
-- SQLite checkpointing is planned for P1. In-graph execution cannot yet resume.
+- SQLite records graph boundaries. Generation cannot resume after restart.
 - One fixed user and one local worker. Each release needs local calibration and approval. Qinghe results apply only to its own dataset.
 - The API serves JSON and SSE on loopback only. Multi-user authentication and multiple agents are out of scope.
 - The project is under active development and has no formal release yet.

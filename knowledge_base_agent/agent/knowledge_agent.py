@@ -22,6 +22,8 @@ from knowledge_base_agent.agent.state import (
     AgentState,
     build_initial_state,
 )
+from knowledge_base_agent.checkpoints.saver import BoundarySaver
+from knowledge_base_agent.checkpoints.scope import require
 from knowledge_base_agent.core.exceptions import AgentError
 from knowledge_base_agent.llm.client import LLMClient
 from knowledge_base_agent.tools.executor import ToolExecutor, evidence_run
@@ -198,14 +200,17 @@ class KnowledgeAgent:
         executor: ToolExecutor,
         *,
         retrieval: RetrievalPolicy | None = None,
+        checkpoint: BoundarySaver | None = None,
     ) -> None:
         """构建并持有可复用的 Agent 编译图。"""
 
         self._retrieval = retrieval
-        self._graph = build_agent_graph(
-            client,
-            executor,
-        )
+        self.checkpoint = checkpoint
+        if checkpoint is None:
+            self._graph = build_agent_graph(client, executor)
+        else:
+            require(retrieval is not None)
+            self._graph = build_agent_graph(client, executor, checkpoint=checkpoint)
 
     @property
     def require_search(self) -> bool:
@@ -242,10 +247,18 @@ class KnowledgeAgent:
         run_id = uuid4().hex if policy else ""
         token = evidence_run.set(run_id or None)
         try:
-            raw_result: object = await self._graph.ainvoke(
-                initial_state,
-                config=config,
-            )
+            saver = self.checkpoint
+            if saver is None:
+                raw_result: object = await self._graph.ainvoke(initial_state, config=config)
+            else:
+                async with saver.turn(context.session_id, context.request_id) as thread:
+                    config["configurable"] = thread["configurable"]
+                    raw_result = await self._graph.ainvoke(
+                        initial_state, config=config, durability="sync"
+                    )
+                    # 在释放轮内引用前核对最终边界，答案仍取原图并走原有引用校验。
+                    last = await saver.aget_tuple(config)
+                    require(last is not None and last.checkpoint["channel_values"] == raw_result)
 
         except GraphRecursionError as exc:
             error_code = "AGENT_RECURSION_LIMIT_EXCEEDED"

@@ -1,4 +1,4 @@
-"""仅在本机启动单 worker 的非流式 API。默认禁止向模型发送上下文。"""
+"""仅在本机启动单 worker JSON / SSE API。默认禁止外发和写入图检查点。"""
 
 import argparse
 import json
@@ -12,6 +12,7 @@ import uvicorn
 from starlette.types import ASGIApp
 
 from knowledge_base_agent.api.app import create_app
+from knowledge_base_agent.bootstrap.chat_runtime import open_chat_runtime
 from knowledge_base_agent.config.settings import load_settings
 from knowledge_base_agent.core.exceptions import ConfigurationError
 
@@ -72,12 +73,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="允许启用知识问答。每个请求还需要单独授权",
     )
+    parser.add_argument(
+        "--checkpoint-sqlite",
+        action="store_true",
+        help="在已获许可的问答服务启用图边界存储，不授予外发许可",
+    )
     args = parser.parse_args(argv)
     try:
         with quiet_console():
             cfg = load_settings()
             host = loopback(cfg.app.api_host)
-            app = create_app(cfg, allow_remote_context=args.allow_remote_context)
+            if args.checkpoint_sqlite:
+                app = create_app(
+                    runtime_factory=lambda: open_chat_runtime(
+                        cfg, allow_remote_context=args.allow_remote_context, checkpoint_sqlite=True
+                    )
+                )
+            else:
+                app = create_app(cfg, allow_remote_context=args.allow_remote_context)
             server = uvicorn.Server(server_config(app, host, cfg.app.api_port))
         print(
             json.dumps(

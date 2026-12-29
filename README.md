@@ -37,6 +37,7 @@ Knowledge Base Agent 面向个人知识管理与智能问答场景，目标是�
 - [x] 结构化切片、双模型检索、索引发布与回滚、引用回填和隔离评测
 - [x] 本机 FastAPI、业务会话与消息持久化、幂等回放和挂起轮次恢复
 - [x] 业务档受控构建、私有题集锚点、不可变校准包和原子切版
+- [x] SSE 与可选的 SQLite 图边界检查点
 - [x] 自动化测试与工程质量检查
 
 ## 技术栈
@@ -52,6 +53,7 @@ Knowledge Base Agent 面向个人知识管理与智能问答场景，目标是�
 | HTTP 客户端 | httpx、httpx2 |
 | API 框架 | FastAPI、Uvicorn 0.57.0 |
 | 业务数据库 | MongoDB（文档、会话、问答轮次） |
+| 图检查点 | langgraph-checkpoint-sqlite 3.2.0, aiosqlite 0.22.1 |
 | 向量数据库 | Milvus 2.5.5，PyMilvus 3.0.4 |
 | 自动化测试 | pytest |
 | 代码质量 | Ruff、mypy |
@@ -92,7 +94,7 @@ flowchart TD
     C -->|普通回答| E([END])
 ```
 
-`KnowledgeAgent(client, executor)` 复用编译图。`await agent.run(context)` 接收 `AgentContext`，返回 `AgentResult`。服务层将可选的 `history` 传入本轮独立状态。业务历史保存在 MongoDB，图本身未使用 Checkpointer。
+`KnowledgeAgent(client, executor)` 复用编译图。`await agent.run(context)` 接收 `AgentContext`，返回 `AgentResult`。服务层将可选的 `history` 传入本轮独立状态。业务历史保存在 MongoDB，图默认关闭 Checkpointer，可按 7.3 显式开启。
 
 | 运行约束 | 当前值 |
 |---|---:|
@@ -221,7 +223,7 @@ MongoDB 的 `documents` 集合记录业务元数据，包括用户、原文件�
 - CLI 的 `artifact_path` 对应数据库的 `artifact.manifest_path`，指向 `documents/<document_id>/attempts/<attempt_count>/manifest.json`。
 - Manifest V1 描述来源、解析器、正文、可选结构文件与图片。`content.md` 统一为 UTF-8 和 LF，TXT 的 `content.format` 为 `plain_text`，MD 和 PDF 为 `markdown`。清单中的正文与附件路径相对清单目录，使用正斜杠。PDF 可以包含 `content_list.json`、`layout.json` 和 `images/`。
 
-**`COMPLETED` 仅表示 5A 导入产物已就绪，不表示已切片、向量化、建立索引或可检索。** 5B 只读取当前用户已完成记录指向的当前尝试。读取前用 `LocalStorage.validate_artifacts` 校验，再比对文档 ID、用户、尝试次数及来源指纹。校验失败应停止，禁止扫描历史目录兜底。MongoDB 在 P0 仅存业务数据，SQLite Checkpointer 计划在 P1 接入，MinIO 留到 P2。
+**`COMPLETED` 仅表示 5A 导入产物已就绪，不表示已切片、向量化、建立索引或可检索。** 5B 只读取当前用户已完成记录指向的当前尝试。读取前用 `LocalStorage.validate_artifacts` 校验，再比对文档 ID、用户、尝试次数及来源指纹。校验失败应停止，禁止扫描历史目录兜底。MongoDB 在 P0 仅存业务数据，SQLite 图检查点按需开启，MinIO 留到 P2。
 
 ## 知识库检索与引用（阶段 5B）
 
@@ -344,7 +346,7 @@ Invoke-RestMethod "$root/$sid/requests/$rid" -NoProxy -SkipHttpErrorCheck
 
 ### 持久化、幂等与恢复
 
-MongoDB 保存业务数据。`PROCESSING` 占位记录身份和问题摘要。`COMPLETED` 在一个文档内原子写入问答对，`FAILED` 只保留失败元数据和安全错误码，不写半轮。组装 `AgentContext.history` 时从最新成功轮向前读取，最多 6 轮、共 6000 个原文字符，遇到放不下的整轮即停止。清理旧引用编号后按时间正序输入，排除历史工具消息和来源。六字段 `AgentState` 每次重建。SQLite Checkpointer 留到 P1。
+MongoDB 保存业务数据。`PROCESSING` 占位记录身份和问题摘要。`COMPLETED` 在一个文档内原子写入问答对，`FAILED` 只保留失败元数据和安全错误码，不写半轮。组装 `AgentContext.history` 时从最新成功轮向前读取，最多 6 轮、共 6000 个原文字符，遇到放不下的整轮即停止。清理旧引用编号后按时间正序输入，排除历史工具消息和来源。六字段 `AgentState` 每次重建。SQLite 图检查点默认关闭。
 
 同一会话最多一个问答在途，进程内跨会话最多两个。服务问答预算 180 秒。创建键按用户隔离，请求键按用户和会话隔离。相同键与相同规范化内容可回放已完成结果，返回 `Idempotent-Replayed: true`，不再推理。相同键改内容返回 409。客户端断线后服务端仍可能完成，先查原请求。
 
@@ -530,6 +532,50 @@ V2 每个新轮次必须重新检索。命中须校验本轮引用，证据不�
 ```powershell
 uv run --locked --offline python -B -m pytest test/test_sse_protocol.py test/test_sse_service.py test/test_sse_retrieval.py test/test_sse_lifecycle.py test/test_sse_api.py test/test_stage7_sse_integration.py -q -rs --tb=short
 uv run --locked --offline python -B -m pytest -q -rs --tb=short
+```
+
+## 7.3 可选 SQLite 图检查点
+
+默认关闭。单 worker 启动时显式传入 `--checkpoint-sqlite`。只有服务端已获外发许可、检索装配成功才打开文件。开关不授予外发权限，每次新提问仍需单独授权。CLI 单次问答、既有评测与只读会话进程不打开业务 SQLite。
+
+```powershell
+# 查看选项。仅在已经授权启动问答服务时才执行第二条
+uv run --locked --offline python -B -m scripts.serve_api --help
+uv run --locked --offline python -B -m scripts.serve_api --allow-remote-context --checkpoint-sqlite
+```
+
+MongoDB 负责占位、单飞、请求冲突、终态、历史与回放。一个已受理请求对应一条独立链。线程摘要取决于业务环境、用户、会话和请求，JSON 与 SSE 共享映射。新轮仍从 Mongo 读取最多 6 轮、6000 字符，模型和工具调用上限仍为 2 和 1。图编译一次，以异步 Saver 和 `durability="sync"` 等待每步保存。SSE 正文仍在引用校验与 Mongo 确认成功后发送。
+
+检查点只保留图边界、版本、计数和随机引用。问题、提示、历史、模型输出、工具参数、证据及错误原文只在轮内映射中暂存，每轮最多 128 个引用、估算 16 MiB。重启后不能续答，图 END 也不能证明 Mongo 已提交。该约束只针对附加的 SQLite，已完成的业务消息按原规则保存在 MongoDB。
+
+文件位于 `DATA_DIR/checkpoints/business/<environment>/<user_key>/graph-v1.sqlite3`。仅使用受控本地目录，禁止共享、链接、云同步和提交文件。不要拆开复制或手删 WAL / SHM。每个作用域独占文件锁、一条 WAL 连接，FULL 同步，忙等待 2 秒。文件合计 256 MiB 预警，512 MiB 拒绝新图。启用后就绪码 `CHECKPOINT_UNAVAILABLE` 表示需停服检查，已完成结果仍可回放。占位后存储失败按 `INTERNAL_ERROR` 查询原键。
+
+### 断线、维护与回退
+
+1. 断线先 GET `/api/v1/sessions/{session_id}/requests/{request_id}`。COMPLETED 直接读回或按原键同题回放。FAILED 需新键重试。若 PROCESSING 持续存在，先确认原进程已经停止，使用原有 `scripts.recover_chat` 核对，按需逐条标记 INTERRUPTED。SQLite 不会修改这些状态。
+2. 停服后使用下列命令。默认只读，精确查询只显示最后保存的步骤和计数。先检查 invalid 和 orphan_writes，异常链不删除。清理前完整读取当前用户所有挂起轮次。启动时与显式清理每次最多删除 100 条已满 24 小时且未受保护的链。时间按最后有效快照的 UTC 时间计算，删除不保证物理擦除。
+3. 仅确认停服后可单独选择清理或压缩。压缩还要求没有挂起、异常链、孤立写入并有足够空间。回退时移除启动开关，重启即可。无需删除文件或迁移 Mongo。
+
+```powershell
+uv run --locked --offline python -B -m scripts.check_chat_checkpoints
+uv run --locked --offline python -B -m scripts.check_chat_checkpoints --session-id $sid --request-id $rid
+# 以下为独立写操作，按需选择
+uv run --locked --offline python -B -m scripts.check_chat_checkpoints --clean --confirm-stopped
+uv run --locked --offline python -B -m scripts.check_chat_checkpoints --compact --confirm-stopped
+```
+
+### 独立验收
+
+专项 80 项，默认全量目标 1209 passed、2 deselected。全量需要 MongoDB、Milvus 和同卷硬链接权限。隔离验收仅使用固定验收 Mongo、随机用户、临时 SQLite、合成模型和本机回环服务。会在验收库保留合成记录。禁止追加 provider 或远程授权参数。
+
+```powershell
+$oldDatabase = $env:MONGODB_DATABASE
+try {
+    $env:MONGODB_DATABASE = 'knowledge_base_agent_stage6_accept'
+    uv run --locked --offline python -B -m scripts.check_chat_api --profile acceptance --mongo-checkpoint
+} finally {
+    $env:MONGODB_DATABASE = $oldDatabase
+}
 ```
 
 ## LLM 调用验证
@@ -756,7 +802,7 @@ uv pip check
 
 - P0 当前仅支持单次工具调用闭环，尚不支持多工具连续协作。
 - KnowledgeAgent 当前只提供异步执行入口。
-- SQLite Checkpointer 计划在 P1 接入，本阶段不恢复图内执行位置。
+- SQLite 支持图边界诊断，重启后不续答。
 - 单机固定用户、单 worker。个人库每次发布均需独立校准和审批。青禾评测结果仅适用于对应数据集。
 - 仅提供回环 JSON 和 SSE API。暂不支持多用户认证或多 Agent。
 - 项目处于开发阶段，暂未发布正式 Release。

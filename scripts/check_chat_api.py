@@ -1,4 +1,4 @@
-"""阶段 6 / 7.2 验收。仅在隔离会话库写入合成轮次，不创建评测索引或覆盖原始资料。"""
+"""阶段 6 / 7.2 / 7.3 隔离验收。只写合成轮次，不创建评测索引或覆盖原始资料。"""
 
 import argparse
 import asyncio
@@ -9,13 +9,17 @@ import socket
 import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from contextlib import asynccontextmanager, suppress
-from datetime import UTC
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
 import uvicorn
+from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.runnables import RunnableLambda
 from pydantic import SecretStr
 from pymongo import MongoClient
 from pymongo.errors import PyMongoError
@@ -23,6 +27,8 @@ from starlette.datastructures import Headers
 from starlette.responses import Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from knowledge_base_agent.agent.citations import RetrievalPolicy
+from knowledge_base_agent.agent.knowledge_agent import KnowledgeAgent
 from knowledge_base_agent.agent.progress import SearchStep, report_search
 from knowledge_base_agent.agent.prompts import INSUFFICIENT
 from knowledge_base_agent.agent.protocol import (
@@ -40,18 +46,33 @@ from knowledge_base_agent.bootstrap.retrieval_agent import (
     check_tracing,
     retrieval_agent,
 )
+from knowledge_base_agent.checkpoints.maintenance import maintain
+from knowledge_base_agent.checkpoints.saver import BoundarySaver, open_saver
+from knowledge_base_agent.checkpoints.scope import Scope as CheckpointScope
 from knowledge_base_agent.config.settings import (
     PROJECT_ROOT,
     MongoSettings,
     Settings,
     load_settings,
 )
-from knowledge_base_agent.conversations.models import CompletedTurn, FailedTurn, ProcessingTurn
+from knowledge_base_agent.conversations.models import (
+    CompletedTurn,
+    FailedTurn,
+    ProcessingTurn,
+    TurnClaim,
+    query_digest,
+)
 from knowledge_base_agent.conversations.repository import MongoConversationRepository
 from knowledge_base_agent.conversations.service import ChatService
 from knowledge_base_agent.core.exceptions import AppError, LLMError
 from knowledge_base_agent.documents.repository import create_mongo_client
+from knowledge_base_agent.llm.client import LLMClient
 from knowledge_base_agent.retrieval import evaluation as ev
+from knowledge_base_agent.retrieval.models import SearchResult
+from knowledge_base_agent.tools.evidence import SEARCH_TOOL, sha
+from knowledge_base_agent.tools.executor import ToolExecutor
+from knowledge_base_agent.tools.knowledge_search import create_knowledge_search
+from knowledge_base_agent.tools.registry import ToolRegistry
 from scripts import evaluate_retrieval as evaluation
 from scripts.serve_api import SafeParser, quiet_console, server_config
 
@@ -74,7 +95,7 @@ def parse(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = SafeParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--profile", required=True, choices=("acceptance", "eval"))
     modes = parser.add_mutually_exclusive_group(required=True)
-    for mode in ("check", "mongo-http", "mongo-sse", "agent"):
+    for mode in ("check", "mongo-http", "mongo-sse", "mongo-checkpoint", "agent"):
         modes.add_argument("--" + mode, dest="mode", action="store_const", const=mode)
     parser.add_argument("--provider", choices=("deepseek", "qwen"))
     parser.add_argument("--allow-remote-context", action="store_true")
@@ -89,7 +110,10 @@ def parse(argv: Sequence[str] | None) -> argparse.Namespace:
     elif (
         args.provider
         or args.allow_remote_context
-        or (args.mode in {"mongo-http", "mongo-sse"} and args.profile != "acceptance")
+        or (
+            args.mode in {"mongo-http", "mongo-sse", "mongo-checkpoint"}
+            and args.profile != "acceptance"
+        )
     ):
         parser.error("mode")
     return args
@@ -529,6 +553,135 @@ async def _sse_acceptance(client: Client, repo: MongoConversationRepository, use
     )
 
 
+class _SyntheticSearch:
+    def __init__(self, user: str, build: str) -> None:
+        self.user = user
+        self.build = build
+        self.calls = 0
+
+    def search(self, query: str, top_k: int) -> SearchResult:
+        _require(query == "合成检索" and top_k == 5, "CHECKPOINT_QUERY")
+        self.calls += 1
+        return SearchResult(self.build, sha(self.user), ())
+
+    async def asearch(self, query: str, top_k: int) -> SearchResult:
+        return self.search(query, top_k)
+
+
+def _synthetic_agent(user: str, saver: BoundarySaver) -> tuple[KnowledgeAgent, _SyntheticSearch]:
+    port = _SyntheticSearch(user, uuid4().hex)
+    registry = ToolRegistry()
+    registry.register(create_knowledge_search(port, user_id=user, build_id=port.build))
+
+    def reply(messages: Any) -> AIMessage:
+        if isinstance(messages[-1], ToolMessage):
+            return AIMessage(content=INSUFFICIENT)
+        return AIMessage(
+            content="",
+            tool_calls=[{"name": SEARCH_TOOL, "id": uuid4().hex, "args": {"query": "合成检索"}}],
+        )
+
+    agent = KnowledgeAgent(
+        LLMClient(RunnableLambda(reply)),
+        ToolExecutor(registry),
+        retrieval=RetrievalPolicy(user, port.build, True),
+        checkpoint=saver,
+    )
+    return agent, port
+
+
+async def _checkpoint_acceptance(
+    client: Client, repo: MongoConversationRepository, user: str
+) -> Row:
+    check_tracing()
+    _require(user.startswith("stage73_"), "CHECKPOINT_SCOPE")
+    with TemporaryDirectory(prefix="kba73-") as tmp:
+        scope = CheckpointScope.acceptance(Path(tmp), CHAT_ACCEPT_DB, str(uuid4()))
+        body = _question("合成轮次")
+        async with open_saver(scope) as saver:
+            agent, port = _synthetic_agent(user, saver)
+            service = ChatService(repo, user_id=user, agent=agent, preflight=saver.db.probe)
+            async with _http(ChatRuntime(service, client, saver.db.probe, None)) as http:
+                sid = await _session(http)
+                url = f"{ROOT}/{sid}/messages"
+                async with (
+                    asyncio.timeout(15),
+                    http.stream("POST", url + "/stream", json=body) as response,
+                ):
+                    events = [pair async for pair in _frames(response, sid, body["request_id"])]
+                _require(
+                    [n for n, _ in events]
+                    == ["start", "tool_start", "tool_end", "delta", "completed"],
+                    "CHECKPOINT_STREAM",
+                )
+                answer = events[-1][1]["result"]
+                _require(
+                    answer["answer"] == INSUFFICIENT and answer["sources"] == [],
+                    "CHECKPOINT_RESULT",
+                )
+                await _replay(http, sid, body, answer)
+                # 在隔离用户下制造已占位但未提交的合成轮次，模拟进程退出。
+                rid = str(uuid4())
+                claim = TurnClaim.model_validate(
+                    dict(
+                        _id=str(uuid4()),
+                        user_id=user,
+                        session_id=sid,
+                        request_id=rid,
+                        started_at=datetime.now(UTC),
+                        query_sha256=query_digest("合成挂起"),
+                    )
+                )
+                pending = await asyncio.to_thread(repo.claim_turn, claim)
+                await agent.run(
+                    AgentContext(session_id=sid, request_id=rid, user_id=user, query="合成挂起")
+                )
+        future = datetime.now(UTC) + timedelta(days=2)
+        audit = await maintain(scope, repo, clean=True, now=future, target=scope.thread(sid, rid))
+        _require(
+            audit["chains"] == 2
+            and audit["deleted"] == audit["protected"] == 1
+            and audit["boundary"]["next_node"] == "end",
+            "CHECKPOINT_PENDING",
+        )
+        reopened = MongoConversationRepository(client, CHAT_ACCEPT_DB, user_id=user)
+        _require(
+            await asyncio.to_thread(reopened.get_request, sid, rid) == pending, "CHECKPOINT_OWNER"
+        )
+        failed = await asyncio.to_thread(
+            reopened.recover_interrupted, pending, finished_at=datetime.now(UTC)
+        )
+        _require(
+            isinstance(failed, FailedTurn) and failed.error_code == "INTERRUPTED",
+            "CHECKPOINT_RECOVERY",
+        )
+        _require(
+            (await maintain(scope, reopened, clean=True, now=future))["deleted"] == 1,
+            "CHECKPOINT_CLEAN",
+        )
+        _require((await maintain(scope, reopened))["chains"] == 0, "CHECKPOINT_REMAINING")
+        local = ChatRuntime(
+            ChatService(reopened, user_id=user), client, None, "REMOTE_CONTEXT_DENIED"
+        )
+        async with _http(local) as http:
+            await _replay(http, sid, body, answer)
+            async with (
+                asyncio.timeout(15),
+                http.stream("POST", url + "/stream", json=body) as response,
+            ):
+                replay = [pair async for pair in _frames(response, sid, body["request_id"])]
+            _require(
+                [n for n, _ in replay] == ["start", "completed"]
+                and replay[0][1]["replayed"]
+                and replay[-1][1]["result"] == answer
+                and port.calls == 2,
+                "CHECKPOINT_REPLAY",
+            )
+        return dict(
+            restart=True, replay=True, protected=True, cleaned=2, synthetic_searches=port.calls
+        )
+
+
 class _CheckedAgent:
     """只有当前合成请求和已校验的合成历史可以送入 Agent。回放误执行也会被拦住。"""
 
@@ -668,6 +821,10 @@ def _execute(args: argparse.Namespace, report: Row) -> None:
                 user = "stage72_" + uuid4().hex
                 repo = _repository(client, user)
                 report.update(asyncio.run(_sse_acceptance(client, repo, user)))
+            elif args.mode == "mongo-checkpoint":
+                user = "stage73_" + uuid4().hex
+                repo = _repository(client, user)
+                report.update(asyncio.run(_checkpoint_acceptance(client, repo, user)))
             return
         with evaluation.open_readonly(cfg, check_only=args.mode == "check") as bundle:
             report.update(

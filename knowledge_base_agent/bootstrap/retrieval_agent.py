@@ -14,6 +14,8 @@ from pymongo import MongoClient
 from knowledge_base_agent.agent.citations import RetrievalPolicy
 from knowledge_base_agent.agent.knowledge_agent import KnowledgeAgent
 from knowledge_base_agent.bootstrap.knowledge_profile import read_calibration
+from knowledge_base_agent.checkpoints.saver import open_saver
+from knowledge_base_agent.checkpoints.scope import Scope
 from knowledge_base_agent.config.settings import PROJECT_ROOT, Settings
 from knowledge_base_agent.core.exceptions import AgentError, RetrievalError
 from knowledge_base_agent.documents.repository import MongoDocumentRepository, create_mongo_client
@@ -163,6 +165,7 @@ async def retrieval_agent(
     *,
     allow_remote_context: bool = False,
     require_search: bool = False,
+    checkpoint_sqlite: bool = False,
 ) -> AsyncIterator[KnowledgeAgent]:
     """一次装配绑定一个构建。切换活动指针后需重新装配。"""
     require_consent(allow_remote_context)
@@ -199,8 +202,13 @@ async def retrieval_agent(
             client = guarded
         else:
             client = LLMClient(model)
+        checkpoint = None
+        if checkpoint_sqlite is True:
+            scope = await asyncio.to_thread(Scope.business, settings)
+            checkpoint = await stack.enter_async_context(open_saver(scope))
         yield KnowledgeAgent(
             client,
             ToolExecutor(registry),
             retrieval=RetrievalPolicy(user, build, require_search=personal or require_search),
+            checkpoint=checkpoint,
         )
