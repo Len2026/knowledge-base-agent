@@ -13,7 +13,11 @@ export function DialogContent({
 }: ComponentProps<typeof D.Content>) {
   return (
     <D.Portal>
-      <D.Overlay className="fixed inset-0 z-40 bg-[#201d15]/30" />
+      <D.Overlay
+        data-slot="dialog-overlay"
+        className="fixed inset-0 z-40"
+        style={{ background: "#000", opacity: 0.4 }}
+      />
       <D.Content
         {...props}
         className={

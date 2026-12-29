@@ -29,6 +29,42 @@ test("degraded read, local creation, no inference", async ({
   await expect(page.getByRole("heading", { name: "离线笔记" })).toBeVisible();
   expect((await stats(request)).posts).toBe(0);
 });
+for (const viewport of [
+  { width: 1280, height: 720 },
+  { width: 390, height: 800 },
+]) {
+  test(`consent overlay stays translucent at ${viewport.width}px`, async ({
+    page,
+    request,
+  }) => {
+    await page.setViewportSize(viewport);
+    await setup(page, request, "normal");
+    await page.getByLabel("输入问题").fill("仅检查授权遮罩");
+    await page.getByLabel("发送问题").click();
+    const dialog = page.getByRole("dialog", { name: "确认本次外发" });
+    const overlay = page.locator('[data-slot="dialog-overlay"]');
+    await expect(dialog).toBeVisible();
+    await expect(overlay).toBeVisible();
+    expect(await overlay.boundingBox()).toEqual({ x: 0, y: 0, ...viewport });
+
+    // Exercise the computed style with and without a conflicting page rule.
+    const checkOverlay = async () => {
+      await expect(overlay).toHaveCSS("background-color", "rgb(0, 0, 0)");
+      await expect(overlay).toHaveCSS("background-image", "none");
+      await expect(overlay).toHaveCSS("opacity", "0.4");
+      await expect(dialog).toHaveCSS("opacity", "1");
+    };
+    await checkOverlay();
+    await page.addStyleTag({
+      content: 'body [data-slot="dialog-overlay"] { background: green; }',
+    });
+    await checkOverlay();
+    await dialog.getByRole("button", { name: "取消" }).click();
+    await expect(overlay).toHaveCount(0);
+    expect((await stats(request)).posts).toBe(0);
+  });
+}
+
 test("cancel, consent, early progress, final sources and zero external URLs", async ({
   page,
   request,
