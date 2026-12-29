@@ -5,7 +5,7 @@ from collections.abc import Iterator
 from enum import Enum, auto
 from typing import Final, TypedDict
 
-from knowledge_base_agent.agent.citations import _REF
+from knowledge_base_agent.agent.citations import scan_citations
 from knowledge_base_agent.agent.prompts import INSUFFICIENT
 from knowledge_base_agent.api.errors import project_error
 from knowledge_base_agent.api.schemas import ChatOut
@@ -22,6 +22,7 @@ from knowledge_base_agent.api.stream_schemas import (
 )
 from knowledge_base_agent.conversations.models import CompletedTurn
 from knowledge_base_agent.conversations.service import ChatResult
+from knowledge_base_agent.core.exceptions import AgentError
 
 MEDIA_TYPE: Final = "text/event-stream; charset=utf-8"
 HEARTBEAT: Final = b": ping\n\n"
@@ -171,7 +172,12 @@ class StreamFrames:
                 raise StreamProtocolError("拒答不能携带来源")
         elif self._phase is _Phase.EMPTY or not output.sources:
             raise StreamProtocolError("检索结果与回答不符")
-        refs = tuple(dict.fromkeys(_REF.findall(output.answer)))
+        try:
+            refs, has_text = scan_citations(output.answer)
+        except AgentError:
+            raise StreamProtocolError("回答引用无效") from None
+        if refs and not has_text:
+            raise StreamProtocolError("引用缺少正文")
         if refs != tuple(source.ref for source in output.sources):
             raise StreamProtocolError("回答与来源快照不一致")
         return output
