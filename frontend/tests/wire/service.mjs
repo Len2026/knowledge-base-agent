@@ -38,11 +38,18 @@ function reset(next) {
   );
   requests.set(row.request_id, row);
 }
-function complete(sid, rid, query, n, answer = "合成回答已提交 [S2]") {
+function complete(
+  sid,
+  rid,
+  query,
+  n,
+  answer = "合成回答已提交 [S2]",
+  ref = "S2",
+) {
   const excerpt = "向量召回负责覆盖，重排用于调整候选片段的相关性顺序。";
   const sources = [
     {
-      ref: "S2",
+      ref,
       document_id: uuid(),
       file_name: "知识库检索笔记.md",
       chunk_id: "a".repeat(64),
@@ -240,7 +247,17 @@ createServer(async (req, res) => {
       res.end();
       return;
     }
-    const r = complete(sid, rid, data.query, n);
+    const r =
+      mode === "citations"
+        ? complete(
+            sid,
+            rid,
+            data.query,
+            n,
+            "合成结论 [S1]。示例 `[S2]`，见 [编号 [S2] 说明](/doc)。\n\n```txt\n[S2]\n```",
+            "S1",
+          )
+        : complete(sid, rid, data.query, n);
     requests.set(rid, r);
     frame("delta", { text: r.answer.slice(0, 2) });
     if (mode === "cut") {

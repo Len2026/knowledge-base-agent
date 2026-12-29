@@ -1,9 +1,11 @@
+import { citationMarkers, matchesCitations } from "./citations";
+import { decodeString } from "micromark-util-decode-string";
 import Markdown from "react-markdown";
 import gfm from "remark-gfm";
 import { Fragment, type ReactNode } from "react";
 import type { Source } from "../api/contracts";
 import { Files, Copy, Check } from "lucide-react";
-import { Component, useState } from "react";
+import { Component, useMemo, useState } from "react";
 class SafeMarkdown extends Component<
   { body: string; children: ReactNode },
   { failed: boolean }
@@ -72,25 +74,27 @@ function references(body: string, sources: Source[]) {
         b = child.position?.end.offset;
       if (a === undefined || b === undefined) return [child];
       const raw = body.slice(a, b);
-      if (raw !== child.value) return [child];
+      // Escapes or entities beside a real citation must not hide its button.
+      const decoded = raw !== child.value;
+      if (decoded && decodeString(raw) !== child.value) return [child];
+      const text = (fragment: string) =>
+        decoded ? decodeString(fragment) : fragment;
       const out: Node[] = [];
       let pos = 0;
-      for (const match of raw.matchAll(
-        /(?<![\[［【\\])\[(S[1-5])\](?![\]］】])/g,
-      )) {
+      for (const match of citationMarkers(raw)) {
         if (!sources.some((s) => s.ref === match[1])) continue;
         if (match.index > pos)
-          out.push({ type: "text", value: raw.slice(pos, match.index) });
+          out.push({ type: "text", value: text(raw.slice(pos, match.index)) });
         out.push({
           type: "element",
           tagName: "span",
           properties: {},
           children: [{ type: "text", value: match[1] }],
         });
-        pos = match.index + 4;
+        pos = match.index + match[0].length;
       }
       if (pos === 0) return [child];
-      return [...out, { type: "text", value: raw.slice(pos) }];
+      return [...out, { type: "text", value: text(raw.slice(pos)) }];
     });
   }
   return () => walk;
@@ -100,15 +104,10 @@ function plain({ children }: { children?: ReactNode }) {
 }
 export function Answer({ body, sources, open }: Props) {
   const [copy, setCopy] = useState("");
-  const refs = Array.from(
-    new Set(
-      Array.from(
-        body.matchAll(/(?<![\[［【\\])\[(S[1-5])\](?![\]］】])/g),
-        (m) => m[1],
-      ),
-    ),
+  const mismatch = useMemo(
+    () => !matchesCitations(body, sources),
+    [body, sources],
   );
-  const mismatch = refs.join() !== sources.map((s) => s.ref).join();
   return (
     <div className="min-w-0">
       {mismatch ? (

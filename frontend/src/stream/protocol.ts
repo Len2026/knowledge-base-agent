@@ -1,3 +1,4 @@
+import { matchesCitations } from "../markdown/citations";
 import { z } from "zod";
 import {
   result,
@@ -90,15 +91,7 @@ export function protocol(
           legacy || insufficient ? !r.sources.length : r.sources.length > 0,
         );
       }
-      const refs = Array.from(
-        new Set(
-          Array.from(
-            r.answer.matchAll(/(?<![\[［【\\])\[(S[1-5])\](?![\]］】])/g),
-            (m) => m[1],
-          ),
-        ),
-      );
-      ensure(refs.join() === r.sources.map((s) => s.ref).join());
+      ensure(matchesCitations(r.answer, r.sources));
       closed = true;
       return { result: r, replayed };
     } else {

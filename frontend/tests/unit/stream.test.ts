@@ -1,3 +1,4 @@
+import { citation, illustrations } from "../fixtures/citations";
 import { it, expect, vi, afterEach } from "vitest";
 import { frames } from "../../src/stream/decode";
 import { protocol } from "../../src/stream/protocol";
@@ -148,4 +149,30 @@ it("accepts error with no tool_end and no text", () => {
     detail: error,
   });
   expect(notify.mock.calls.every(([p]) => !p.text)).toBe(true);
+});
+
+function completeCited(answer: string, sources = [citation]) {
+  const run = protocol(sid, rid, vi.fn());
+  run("start", start);
+  run("tool_start", { ...head(2), name: "knowledge_search" });
+  run("tool_end", { ...head(3), name: "knowledge_search", outcome: "hits" });
+  run("delta", { ...head(4), text: answer });
+  return run("completed", {
+    ...head(5),
+    result: { ...result, answer, sources },
+  });
+}
+
+it.each(illustrations)(
+  "accepts completed with a literal marker in $name",
+  ({ body }) => {
+    expect(completeCited(body)).toEqual({
+      result: { ...result, answer: body, sources: [citation] },
+      replayed: false,
+    });
+  },
+);
+it("still rejects a missing prose source and an extra snapshot", () => {
+  expect(() => completeCited("结论 [S1]，另见 [S2]")).toThrow();
+  expect(() => completeCited("正文没有引用，只有示例 `[S1]`")).toThrow();
 });

@@ -6,3 +6,8 @@ playwright-report/
 *.tsbuildinfo
 *.log
 .vite/
+
+# The root Python lib/ rule also matches this shadcn helper.
+!/src/lib/
+/src/lib/*
+!/src/lib/utils.ts
