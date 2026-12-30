@@ -2,16 +2,41 @@
 
 English | [简体中文](README.md)
 
-A personal knowledge-base-centered AI agent project built with Python, LangChain, and LangGraph. It is being developed incrementally to support LLM conversations, tool calling, knowledge retrieval, and session management.
+Knowledge Agent runs a local workspace for questions about your notes or the public web. Start a separate session for each source. Select a citation from `[S1]` to `[S5]` to inspect the document passage or web excerpt behind the answer.
 
-> Current version: 0.1.0  
-> Stage 7.1 adds personal index publication, calibration and rollback. Local sessions and replay remain available by default. Live inference requires explicit approval.
+[Workspace](#frontend-workspace) · [Architecture](#architecture) · [Getting started](#getting-started) · [Publish an index](#stage-71--publishing-and-calibrating-a-personal-knowledge-base) · [Web search](#74-public-web-search)
 
-## Overview
+> **0.1.0 · `stage-7.4-complete`**　Local sessions and status lookup are enabled by default. Remote inference and web search require startup flags and confirmation before each submission.
 
-Knowledge Base Agent is designed for personal knowledge management and intelligent question answering. Its goal is to build an AI agent capable of understanding user queries, selecting tools, retrieving relevant documents, and providing source citations.
+## Frontend workspace
 
-The project follows an incremental development approach, starting with application infrastructure and unified LLM invocation before moving toward agent workflows, knowledge retrieval, and API services.
+**Personal knowledge base.** Ask follow-up questions in the same session. Here the agent reports insufficient evidence for a pandas question, then cites three sources when explaining `break` and `continue`.
+
+![Personal workspace showing an abstention and an answer with three citations](docs/images/frontend-workspace.png)
+
+**Web search.** Choose web search in the sidebar before creating a session. Selecting `[S5]` shows the page title, domain, retrieval time and excerpt for an answer about Python decorators. Only clicking the external link opens the website.
+
+![Python decorator answer with matching web sources in the right panel](docs/images/web_search.png)
+
+## Architecture
+
+```mermaid
+flowchart TD
+    UI["Workspace · React + Vite"] -->|JSON / SSE| API["FastAPI"]
+    API --> Chat["ChatService · Consent, replay and concurrency"]
+    Chat <--> Mongo[("MongoDB · Sessions and turns")]
+    Chat -->|New request| Agent["KnowledgeAgent · LangGraph"]
+    Agent <--> Model["DeepSeek / Qwen"]
+    Agent -.-> SQLite[("Optional SQLite · Graph boundaries")]
+    Agent -->|Personal session| KB["knowledge_search"]
+    Agent -->|Web session| Web["web_search"]
+    KB --> Local["BGE-M3 · Milvus · BGE reranker"]
+    Web --> Remote["Tavily Search"]
+```
+
+Each session has a fixed source. The server requires the matching tool. Insufficient local evidence never triggers a web search. Web search uses only the question confirmed for that turn. Both modes share one graph and two in-flight slots, with one active turn per session.
+
+The service validates citations and confirms the MongoDB commit before returning JSON or emitting answer chunks over SSE. On disconnect, the UI checks the original request. SQLite stores graph boundaries only. Generation cannot resume after a restart.
 
 ## Implemented Features
 
@@ -39,6 +64,7 @@ The project follows an incremental development approach, starting with applicati
 - [x] Controlled business builds, private evidence anchors, immutable calibration packages and atomic switching
 - [x] SSE and optional SQLite graph checkpoints
 - [x] Browser workspace with per-request consent, source inspection and status recovery
+- [x] Fixed session scope, Tavily web search and SSE v2
 - [x] Automated testing and code quality checks
 
 ## Technology Stack
@@ -53,6 +79,8 @@ The project follows an incremental development approach, starting with applicati
 | Data validation | Pydantic |
 | HTTP clients | httpx, httpx2 |
 | API framework | FastAPI, Uvicorn 0.57.0 |
+| Frontend | React, TypeScript, Vite, shadcn/ui, Motion, Lucide |
+| Web search | Tavily Search API |
 | Business database | MongoDB (documents, sessions and chat turns) |
 | Graph checkpoints | langgraph-checkpoint-sqlite 3.2.0, aiosqlite 0.22.1 |
 | Vector database | Milvus 2.5.5 with PyMilvus 3.0.4 |
@@ -71,10 +99,11 @@ knowledge-base-agent/
 │   ├── conversations/  # Session storage, history window and chat service
 │   ├── core/           # Exceptions, logging, and infrastructure
 │   ├── documents/      # Models, repository, parsers, local storage and ingestion service
-│   ├── integrations/   # MinerU, BGE, Milvus
+│   ├── integrations/   # MinerU, BGE, Milvus, Tavily
 │   ├── llm/            # Model factory and unified LLM invocation
 │   ├── retrieval/      # Chunking, indexing, search and evaluation
 │   └── tools/          # Tool registry, execution, and calling loop
+├── frontend/           # Browser workspace, local proxy and browser tests
 ├── eval/stage5b/       # Qinghe corpus, development and fixed questions
 ├── scripts/            # Import, retrieval, serving, isolated checks and recovery
 ├── test/               # Unit, graph-level, and stage integration tests
@@ -103,46 +132,34 @@ flowchart TD
 | `MAX_TOOL_CALLS` | 1 |
 | `GRAPH_RECURSION_LIMIT` | 8 |
 
-Modes that allow direct answers use one model call for those answers. A successful tool loop uses two model calls and one tool execution. In retrieval mode, only verified evidence cited in the final answer enters `AgentResult.sources`. Direct answers and abstentions have an empty list. Invalid citations and repeated tool calls fail.
+The diagram shows the generic node routing. V2 chat requires the designated tool on the first model call. An immediate answer fails with 502. The normal path runs one tool and makes two model calls. `AgentResult.sources` contains only verified, cited evidence. An abstention has an empty source list.
 
 ## Getting Started
 
-### 1. Requirements
+The examples use PowerShell 7. To explore the UI without a database, try the [synthetic demo](#synthetic-demo). If dependencies and an active index are already in place, go to [Start the backend](#start-the-backend).
 
-- Python 3.11
-- uv
-- Git
+### Install and configure
 
-### 2. Clone the Repository
-
-```bash
-git clone https://github.com/Len2026/knowledge-base-agent.git
-cd knowledge-base-agent
-```
-
-### 3. Install Dependencies
-
-```bash
-uv sync --locked
-```
-
-### 4. Configure Environment Variables
-
-Windows PowerShell:
+Install Git, Python 3.11 and uv. Node.js 24 and npm 11 are recommended for the frontend. The first installation downloads dependencies. If you already cloned the repository, start with `uv sync` at its root.
 
 ```powershell
-if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+git clone https://github.com/Len2026/knowledge-base-agent.git
+Set-Location -LiteralPath .\knowledge-base-agent
+uv sync --locked
+if (-not (Test-Path -LiteralPath .env)) { Copy-Item .env.example .env }
 ```
 
-Linux / macOS:
+On Linux and macOS, use `cd knowledge-base-agent` and `cp -n .env.example .env` to preserve any existing configuration.
 
-```bash
-cp -n .env.example .env
-```
+Edit `.env` at the repository root. System environment variables take precedence. Keep secrets on the backend. Never commit `.env` or put credentials in Vite settings. Each row below builds on the previous one.
 
-Configure the API keys, model names, and base URLs according to your model provider.
+| Feature | Services and configuration |
+|---|---|
+| Local sessions | Start MongoDB and set `MONGODB_URI`. Check the business database `MONGODB_DATABASE`, fixed identity `DEFAULT_USER_ID` and writable `DATA_DIR`. Startup checks session indexes. |
+| Personal Q&A | Start Milvus, set `MILVUS_URI` and supply `MILVUS_TOKEN` if required. Point `BGE_M3` and `BGE_RERANKER` to the local BGE-M3 and bge-reranker-v2-m3 directories. On first use, [import documents](#document-ingestion-stage-5a), then [calibrate and activate a V2 index](#stage-71--publishing-and-calibrating-a-personal-knowledge-base). Match `RETRIEVAL_MIN_SCORE` to the active calibration. Select one remote model below. |
+| Web search | With personal Q&A ready, set `TAVILY_API_KEY`. Web sessions depend on V2 readiness but send no notes, history or local search results to the search provider. |
 
-DeepSeek:
+**Choose one model configuration.** Supply a key for DeepSeek. For Qwen, set the key, model and compatible endpoint for your account and region. Restart the backend after switching providers or changing settings.
 
 ```dotenv
 LLM_PROVIDER=deepseek
@@ -151,25 +168,62 @@ DEEPSEEK_MODEL=deepseek-flash
 DEEPSEEK_BASE_URL=https://api.deepseek.com
 ```
 
-Qwen:
-
 ```dotenv
+LLM_PROVIDER=qwen
 DASHSCOPE_API_KEY=
 QWEN_MODEL=qwen4-max
 DASHSCOPE_BASE_URL=
 ```
 
-Once both providers are configured, switch between them by changing only `LLM_PROVIDER`.
+### Start the backend
 
-Never commit a `.env` file containing real API keys.
+Use terminal A at the repository root. Keep `API_HOST=127.0.0.1` and `API_PORT=8000` to match the fixed frontend proxy. Use one worker and turn off external tracing. `python -m main` only checks application initialization.
 
-### 5. Initialize the Application
-
-```bash
-uv run --locked python -m main
+```powershell
+$env:LANGCHAIN_TRACING = 'false'
+$env:LANGCHAIN_TRACING_V2 = 'false'
+$env:LANGSMITH_TRACING = 'false'
 ```
 
-This entry point checks configuration and initialization. Use `scripts.serve_api` below to start the server.
+**Run one command from the table.** Stop the previous server with `Ctrl+C` before switching modes. `uv --offline` restricts dependency resolution only. Authorized chat requests can still use the network.
+
+| Mode | Run at the repository root |
+|---|---|
+| Local sessions and status lookup, inference disabled | `uv run --locked --offline python -B -m scripts.serve_api` |
+| Personal Q&A | `uv run --locked --offline python -B -m scripts.serve_api --allow-remote-context` |
+| Personal Q&A and web search | `uv run --locked --offline python -B -m scripts.serve_api --allow-remote-context --allow-web-search` |
+| Both sources with SQLite checkpoints | `uv run --locked --offline python -B -m scripts.serve_api --allow-remote-context --allow-web-search --checkpoint-sqlite` |
+
+- `--allow-remote-context` enables the remote model. Personal sessions send the question, relevant history and retrieved passages.
+- `--allow-web-search` requires the previous flag. After confirmation, Tavily and the model receive the entire current question. The model also receives result numbers, titles and excerpts. Each question stands alone and may incur charges.
+- `--checkpoint-sqlite` can accompany either Q&A mode. It opens checkpoints only after chat initialization succeeds and grants no inference permission on its own.
+
+### Check readiness and start the frontend
+
+Use terminal B at the repository root. After `STARTING` appears, check liveness and readiness for both scopes. These GET requests call neither the remote model nor the search provider.
+
+```powershell
+$base = 'http://127.0.0.1:8000'
+Invoke-RestMethod "$base/health/live" -NoProxy
+Invoke-RestMethod "$base/health/ready" -NoProxy -SkipHttpErrorCheck
+Invoke-RestMethod "$base/health/ready?scope=web" -NoProxy -SkipHttpErrorCheck
+```
+
+A 200 response from `live` means the process responds. In default mode, expect 503 from `ready` with `sessions_ready=true` and `chat_ready=false`. With Q&A enabled, expect 200 for the enabled scope. If only web readiness returns `WEB_SEARCH_NOT_READY`, check the web flag, key and active index version. Readiness cannot confirm live provider availability.
+
+Continue in terminal B to start Vite. Run `npm ci` on first use and whenever the lockfile changes.
+
+```powershell
+Set-Location -LiteralPath .\frontend
+npm ci --no-audit --no-fund
+npm run dev
+```
+
+Open the [personal workspace](http://127.0.0.1:5173/) or the [web workspace](http://127.0.0.1:5173/?scope=web). Keep the host at `127.0.0.1` and the port at 5173. Review the disclosure before confirming each question. Changing workspaces clears unsent drafts. Press `Ctrl+C` in each terminal to shut down.
+
+### Synthetic demo
+
+No MongoDB, model credentials or live searches are required. Install frontend dependencies in `frontend/`. From that directory, run `node tests/wire/service.mjs` in one terminal and `npm run dev -- --mode synthetic` in another. Open the [demo workspace](http://127.0.0.1:5186/). This demo covers the personal workspace. See the [frontend test guide](frontend/README.md) for web scenarios.
 
 ## Document ingestion (Stage 5A)
 
@@ -319,6 +373,8 @@ Invoke-RestMethod "$root/$sid/messages" -NoProxy
 Only after approving disclosure of questions, selected history and evidence, stop the original process and start `uv run --locked --offline python -B -m scripts.serve_api --allow-remote-context`. Each message POST also requires the JSON boolean `allow_remote_context=true`. Disable external tracing. Check for ready 200 after configuring the LLM, Milvus, BGE, the user's active index, a matching `agent-calibration.json` and `RETRIEVAL_MIN_SCORE`. Restart after an observed index change, even after rollback. Use the approved Stage 7.1 package and its threshold for the personal database.
 
 ### Nine HTTP operations including Stage 7.2
+
+The table describes the default personal scope. See [Web search](#74-public-web-search) for scope selection, consent fields and input limits.
 
 `S` stands for `/api/v1/sessions`. POST accepts JSON objects and rejects unknown fields, duplicate keys and client-supplied users, history or models. Use canonical lowercase hyphenated UUIDv4 IDs. Timestamps are UTC with millisecond storage precision.
 
@@ -545,7 +601,7 @@ uv run --locked --offline python -B -m scripts.serve_api --help
 uv run --locked --offline python -B -m scripts.serve_api --allow-remote-context --checkpoint-sqlite
 ```
 
-MongoDB owns admission, single-flight enforcement, conflicts, outcomes, history and replay. Each admitted request gets a separate chain derived from the environment, user, session and request. JSON and SSE share that mapping. Each turn loads at most six complete pairs and 6000 characters from Mongo. The limits remain two model calls and one tool call. The graph compiles once and awaits the asynchronous Saver at each boundary with `durability="sync"`. SSE delivers answer text only after citation checks and confirmed Mongo commit.
+MongoDB owns admission, single-flight enforcement, conflicts, outcomes, history and replay. Each admitted request gets a separate chain derived from the environment, user, session and request. JSON and SSE share that mapping. Personal turns load at most six complete pairs and 6000 characters from Mongo. Web turns load no history. The limits remain two model calls and one tool call. The graph compiles once and awaits the asynchronous Saver at each boundary with `durability="sync"`. SSE delivers answer text only after citation checks and confirmed Mongo commit.
 
 SQLite holds graph positions, versions, counters and random references. The checkpoint adapter keeps queries, prompts, history, drafts, tool arguments, evidence and error text in memory for the current turn only. Each turn allows 128 references and an estimated 16 MiB. A restart cannot resume generation. Graph END alone does not confirm a Mongo commit. Completed business messages remain in Mongo under the existing contract.
 
@@ -604,28 +660,6 @@ Run from the repository root. The tests use a synthetic index, simulated MongoDB
 ```powershell
 uv run --locked --offline pytest -q test/test_stage7_web_integration.py test/test_web_api.py
 ```
-
-## Frontend workspace
-
-![Knowledge Agent session list, conversation and source panel](docs/images/frontend-workspace.png)
-
-Manage conversations, follow retrieval progress and select a citation such as `[S1]` to inspect its source and line range. The server validates and saves the complete answer before streaming chunks. After a disconnect, the UI checks the original request without resubmitting it.
-
-Open two PowerShell terminals at the repository root. Configure MongoDB as described in Stage 6. Start the API in the first terminal. Its default mode supports browsing saved sessions without calling a remote model.
-
-```powershell
-uv run --locked --offline python -B -m scripts.serve_api
-```
-
-Use Node.js 24 and npm 11 in the second terminal. Run `npm ci` on first use and after lockfile changes.
-
-```powershell
-Set-Location -LiteralPath .\frontend
-npm ci --no-audit --no-fund
-npm run dev
-```
-
-Open the [local workspace](http://127.0.0.1:5173). Vite forwards selected routes to `127.0.0.1:8000`. Keep both services on loopback and store credentials on the backend. Live questions require the Stage 6 startup permission and confirmation for each transfer of the question, necessary history and excerpts. For a synthetic demo on port 5186, follow the [frontend guide](frontend/README.md).
 
 ## LLM Verification
 
@@ -726,6 +760,8 @@ In live verification on December 15, 2026, `deepseek-flash` and `qwen4-max` each
 
 ## Testing and Code Quality
 
+The local default suite at `stage-7.4-complete` recorded **1346 passed, 2 deselected**. A full run needs MongoDB and Milvus connectivity and permission to create same-volume hard links.
+
 Stage 3 integration tests:
 
 ```bash
@@ -779,7 +815,7 @@ uv run --locked --offline mypy --platform win32 .
 git diff --check
 ```
 
-Stage 6 closed with 975 passed and 2 deselected (823 + 152). Use Stage 7.2 for the current target.
+Stage 6 closed with 975 passed and 2 deselected (823 + 152).
 
 ```powershell
 uv run --locked --offline pytest test/test_dependencies.py -k 'mongodb_ping or milvus_list_collections' -v -rs
@@ -788,7 +824,7 @@ uv run --locked --offline pytest -q -rs --tb=short
 
 ### Stage 5B acceptance baseline
 
-At Stage 5B closeout there were 16 integration cases, 44 across three stages and 160 in Stage 5B. The default run recorded 823 passed and 2 deselected. The following commands are historical. Use Stage 7.2 for the current target. Run slow tests separately when local model loading is intended.
+At Stage 5B closeout there were 16 integration cases, 44 across three stages and 160 in Stage 5B. The default run recorded 823 passed and 2 deselected. The following commands are historical. Run slow tests separately when local model loading is intended.
 
 ```powershell
 uv run --locked --offline pytest test/test_stage5b_integration.py -v
@@ -848,7 +884,7 @@ uv pip check
 | 7.2 | SSE chat and disconnect recovery | Completed |
 | 7.3 | SQLite graph checkpoints | Completed |
 | Frontend MVP | Local browser workspace | Completed |
-| 7.4 | Optional web search with per-turn consent | Off by default |
+| 7.4 | Optional web search with per-turn consent | Completed, off by default |
 
 ## Current Limitations
 
@@ -868,5 +904,9 @@ uv pip check
 - `stage-5a-complete`: Document ingestion and Manifest V1
 - `stage-5b-complete` records retrieval and citations.
 - `stage-6-complete` records persistent sessions and the local API at `bfd4801`.
+- `stage-7.1-complete` records personal index publication and calibration at `9f0ff3c`.
+- `stage-7.2-complete` records SSE and disconnect recovery at `68d9ef7`.
+- `stage-7.3-complete` records SQLite graph checkpoints at `a6db043`.
+- `stage-7.4-complete` records web search and session scope isolation at `62eccd7`.
 
 Stage tags are development milestones rather than separate software releases.

@@ -2,16 +2,41 @@
 
 [English](README.en.md) | 简体中文
 
-一个以个人知识库为核心的 AI Agent 项目，采用 Python、LangChain 和 LangGraph 技术体系，逐步实现大模型对话、工具调用、知识库检索与会话管理能力。
+知简是一款在本机运行的问答工作区。你可以向个人笔记提问，也可以单独开一个网页会话查公开资料。回答中的 `[S1]` 至 `[S5]` 可直接定位到文档片段或网页摘要。
 
-> 当前版本：0.1.0  
-> 阶段 7.1 已支持个人知识库发布、校准和回滚。默认开放本机会话与已完成请求回放，远端问答需单独授权。
+[界面预览](#知简前端工作区) · [系统架构](#系统架构) · [快速开始](#快速开始) · [个人库发布](#阶段-71--个人知识库发布与校准) · [网页搜索](#74-公开网页搜索)
 
-## 项目简介
+> **0.1.0 · `stage-7.4-complete`**　默认只启用本机会话与回查。远程问答和网页搜索需要启动开关及每次发送前的确认。
 
-Knowledge Base Agent 面向个人知识管理与智能问答场景，目标是构建一个能够理解用户问题、主动调用工具、检索知识文档并提供来源引用的 AI Agent。
+## 知简前端工作区
 
-项目采用分阶段开发方式，从基础设施和统一 LLM 调用层开始，逐步实现工具调用、Agent 工作流、知识库检索及 API 服务。
+**个人知识库**　同一会话可连续提问。图中，笔记无法回答 pandas 问题时，知简提示证据不足。回答 `break` 和 `continue` 的区别时，正文标出了三条来源。
+
+![个人知识库中一次证据不足的拒答和一次带三条引用的回答](docs/images/frontend-workspace.png)
+
+**网页搜索**　先在侧栏切换来源，再新建会话。点击图中的 `[S5]` 可以核对 Python 装饰器的资料标题、域名、检索时间和摘要。只有主动点击外链才会访问原网站。
+
+![网页搜索回答 Python 装饰器问题，右侧显示对应的网页来源](docs/images/web_search.png)
+
+## 系统架构
+
+```mermaid
+flowchart TD
+    UI["知简 · React + Vite"] -->|JSON / SSE| API["FastAPI"]
+    API --> Chat["ChatService · 授权、幂等、并发"]
+    Chat <--> Mongo[("MongoDB · 会话与问答轮次")]
+    Chat -->|新请求| Agent["KnowledgeAgent · LangGraph"]
+    Agent <--> Model["DeepSeek / Qwen"]
+    Agent -.-> SQLite[("可选 SQLite · 图边界")]
+    Agent -->|个人库会话| KB["knowledge_search"]
+    Agent -->|网页会话| Web["web_search"]
+    KB --> Local["BGE-M3 · Milvus · BGE 重排"]
+    Web --> Remote["Tavily Search"]
+```
+
+一个会话只用一种来源。服务端按会话范围指定工具，个人库证据不足时不会自动联网。网页搜索只使用本轮确认的问题。两类会话共享同一张图和两个在途名额，同一会话一次只处理一轮。
+
+模型生成完整回答后，服务端校验引用并确认 MongoDB 提交，再通过 JSON 返回或按 SSE 分块发送正文。断线后前端按原请求回查。SQLite 只记录图执行边界，重启后不续答。
 
 ## 当前已实现功能
 
@@ -39,6 +64,7 @@ Knowledge Base Agent 面向个人知识管理与智能问答场景，目标是�
 - [x] 业务档受控构建、私有题集锚点、不可变校准包和原子切版
 - [x] SSE 与可选的 SQLite 图边界检查点
 - [x] 知简前端工作区、逐次授权、引用面板与断线回查
+- [x] 固定会话来源、Tavily 网页搜索与 SSE v2
 - [x] 自动化测试与工程质量检查
 
 ## 技术栈
@@ -53,6 +79,8 @@ Knowledge Base Agent 面向个人知识管理与智能问答场景，目标是�
 | 数据校验 | Pydantic |
 | HTTP 客户端 | httpx、httpx2 |
 | API 框架 | FastAPI、Uvicorn 0.57.0 |
+| 前端 | React、TypeScript、Vite、shadcn/ui、Motion、Lucide |
+| 网页搜索 | Tavily Search API |
 | 业务数据库 | MongoDB（文档、会话、问答轮次） |
 | 图检查点 | langgraph-checkpoint-sqlite 3.2.0, aiosqlite 0.22.1 |
 | 向量数据库 | Milvus 2.5.5，PyMilvus 3.0.4 |
@@ -71,10 +99,11 @@ knowledge-base-agent/
 │   ├── conversations/  # 会话仓储、历史窗口和对话服务
 │   ├── core/           # 异常与日志等基础设施
 │   ├── documents/      # 文档模型、仓储、解析器、本地存储与导入服务
-│   ├── integrations/   # MinerU, BGE, Milvus
+│   ├── integrations/   # MinerU, BGE, Milvus, Tavily
 │   ├── llm/            # LLM 模型工厂与统一调用层
 │   ├── retrieval/      # 切片、索引、查询和评测
 │   └── tools/          # 工具注册、执行与调用闭环
+├── frontend/           # 知简工作区、本机代理与浏览器测试
 ├── eval/stage5b/       # Qinghe corpus, development and fixed questions
 ├── scripts/            # 导入、检索、服务启动、隔离验收与恢复
 ├── test/               # 单元、图级与阶段集成测试
@@ -103,46 +132,34 @@ flowchart TD
 | `MAX_TOOL_CALLS` | 1 |
 | `GRAPH_RECURSION_LIMIT` | 8 |
 
-允许直答的模式只需调用一次模型。正常工具路径调用两次模型、执行一次工具。检索模式下只有经核验且在最终回答中实际引用的证据会进入 `AgentResult.sources`。普通回答和无证据拒答返回空列表，非法引用或重复工具调用会失败。
+上图表示通用节点路由。V2 问答首轮强制调用指定工具，首轮直接回答会返回 502。正常路径执行一次工具、调用两次模型。只有通过校验且实际引用的证据会进入 `AgentResult.sources`。证据不足时拒答并返回空来源列表。
 
 ## 快速开始
 
-### 1. 环境要求
+以下以 PowerShell 7 为例。想先看界面且没有数据库时，可直接使用下方的[合成演示](#合成演示)。已安装依赖并激活索引时，可直接看[启动后端](#启动后端)。
 
-- Python 3.11
-- uv
-- Git
+### 安装与配置
 
-### 2. 获取项目
-
-```bash
-git clone https://github.com/Len2026/knowledge-base-agent.git
-cd knowledge-base-agent
-```
-
-### 3. 安装依赖
-
-```bash
-uv sync --locked
-```
-
-### 4. 配置环境变量
-
-Windows PowerShell：
+准备 Git、Python 3.11 和 uv。前端推荐 Node.js 24 与 npm 11。首次安装需要下载依赖。已克隆仓库时，从根目录的 `uv sync` 开始执行。
 
 ```powershell
-if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+git clone https://github.com/Len2026/knowledge-base-agent.git
+Set-Location -LiteralPath .\knowledge-base-agent
+uv sync --locked
+if (-not (Test-Path -LiteralPath .env)) { Copy-Item .env.example .env }
 ```
 
-Linux / macOS：
+Linux 和 macOS 用户可用 `cd knowledge-base-agent` 进入目录，并用 `cp -n .env.example .env` 保留已有配置。
 
-```bash
-cp -n .env.example .env
-```
+编辑仓库根目录的 `.env`。同名系统环境变量优先。只在后端保存真实密钥，勿提交 `.env` 或把密钥写进 Vite 配置。按需要逐行增加下表中的配置。
 
-根据实际模型服务填写 API Key、模型名称与 Base URL。
+| 要使用的功能 | 需要准备的服务与配置 |
+|---|---|
+| 本机会话 | 启动 MongoDB，填写 `MONGODB_URI`。确认业务库 `MONGODB_DATABASE`、固定用户 `DEFAULT_USER_ID` 和可写的 `DATA_DIR`。启动时会检查会话索引。 |
+| 个人库问答 | 启动 Milvus，配置 `MILVUS_URI` 和所需的 `MILVUS_TOKEN`。`BGE_M3`、`BGE_RERANKER` 分别指向本地 BGE-M3 和 bge-reranker-v2-m3 目录。首次使用先[导入文档](#文档导入阶段-5a)，再[校准并激活 V2 索引](#阶段-71--个人知识库发布与校准)。`RETRIEVAL_MIN_SCORE` 必须与活动校准包一致。再选一个远程模型。 |
+| 网页搜索 | 在个人库问答已就绪的基础上，配置 `TAVILY_API_KEY`。网页会话仍依赖 V2 服务就绪，但不把笔记、历史或本地检索结果发给搜索商。 |
 
-DeepSeek：
+**模型配置二选一。** 选用 DeepSeek 时填写密钥。选用 Qwen 时按账号与区域填写密钥、模型名和兼容端点。切换提供商或更改配置后重启后端。
 
 ```dotenv
 LLM_PROVIDER=deepseek
@@ -151,25 +168,62 @@ DEEPSEEK_MODEL=deepseek-flash
 DEEPSEEK_BASE_URL=https://api.deepseek.com
 ```
 
-Qwen：
-
 ```dotenv
+LLM_PROVIDER=qwen
 DASHSCOPE_API_KEY=
 QWEN_MODEL=qwen4-max
 DASHSCOPE_BASE_URL=
 ```
 
-完成两套模型配置后，只需修改 `LLM_PROVIDER` 即可切换提供商。
+### 启动后端
 
-请勿将包含真实 API Key 的 `.env` 文件提交到版本控制系统。
+在终端 A 的仓库根目录执行。保留 `API_HOST=127.0.0.1`、`API_PORT=8000`，前端代理固定连接该地址。使用单 worker，关闭外部跟踪。`python -m main` 只检查应用初始化。
 
-### 5. 应用初始化
-
-```bash
-uv run --locked python -m main
+```powershell
+$env:LANGCHAIN_TRACING = 'false'
+$env:LANGCHAIN_TRACING_V2 = 'false'
+$env:LANGSMITH_TRACING = 'false'
 ```
 
-该入口检查配置与初始化。启动服务请使用下文的 `scripts.serve_api`。
+**只选一条启动命令。** 如需切换模式，先按 `Ctrl+C` 停止原服务。`uv --offline` 只限制依赖解析，已授权的问答仍会外发。
+
+| 模式 | 在仓库根目录运行 |
+|---|---|
+| 本机会话与回查，默认不推理 | `uv run --locked --offline python -B -m scripts.serve_api` |
+| 个人库问答 | `uv run --locked --offline python -B -m scripts.serve_api --allow-remote-context` |
+| 个人库问答与网页搜索 | `uv run --locked --offline python -B -m scripts.serve_api --allow-remote-context --allow-web-search` |
+| 两种来源与 SQLite 检查点 | `uv run --locked --offline python -B -m scripts.serve_api --allow-remote-context --allow-web-search --checkpoint-sqlite` |
+
+- `--allow-remote-context` 允许装配远程模型。个人库提问会发送问题、必要历史和检索片段。
+- `--allow-web-search` 必须与前一开关同时使用。确认后，Tavily 和模型接收本轮完整问题，模型还接收结果编号、标题和摘要。每轮独立，可能产生费用。
+- `--checkpoint-sqlite` 可追加到任一问答命令。只有问答装配成功才打开检查点，单独使用不会启用问答。
+
+### 检查就绪并启动前端
+
+在终端 B 的仓库根目录执行。出现 `STARTING` 后，先检查存活与两种范围的就绪状态。下列 GET 不会触发模型或搜索。
+
+```powershell
+$base = 'http://127.0.0.1:8000'
+Invoke-RestMethod "$base/health/live" -NoProxy
+Invoke-RestMethod "$base/health/ready" -NoProxy -SkipHttpErrorCheck
+Invoke-RestMethod "$base/health/ready?scope=web" -NoProxy -SkipHttpErrorCheck
+```
+
+`live` 返回 200 表示进程可响应。默认模式下，`ready` 返回 503 且 `sessions_ready=true`、`chat_ready=false` 属于预期。启用问答后，对应范围应返回 200。若只有网页范围返回 `WEB_SEARCH_NOT_READY`，检查网页开关、密钥和活动索引版本。就绪检查无法验证第三方服务的实时可用性。
+
+继续在终端 B 启动 Vite。首次安装或锁文件变化时运行 `npm ci`。
+
+```powershell
+Set-Location -LiteralPath .\frontend
+npm ci --no-audit --no-fund
+npm run dev
+```
+
+打开[个人库工作区](http://127.0.0.1:5173/)或[网页工作区](http://127.0.0.1:5173/?scope=web)。使用 `127.0.0.1`，保留端口 5173。只在核对外发内容后确认本次提问。切换工作区会清空未发送的草稿。结束时在两个终端分别按 `Ctrl+C`。
+
+### 合成演示
+
+无需 MongoDB、模型密钥或真实搜索。先在 `frontend/` 安装前端依赖。两个终端都进入该目录，分别运行 `node tests/wire/service.mjs` 和 `npm run dev -- --mode synthetic`，打开[演示工作区](http://127.0.0.1:5186/)。此演示只覆盖个人库界面，网页场景见[前端测试说明](frontend/README.md)。
 
 ## 文档导入（阶段 5A）
 
@@ -319,6 +373,8 @@ Invoke-RestMethod "$root/$sid/messages" -NoProxy
 只有允许发送问题、选中的历史和检索片段时，才在停止原进程后用 `uv run --locked --offline python -B -m scripts.serve_api --allow-remote-context` 启动。仍需每次 POST 提问时显式提供 JSON 布尔值 `allow_remote_context=true`。关闭外部跟踪。配置 LLM、Milvus、BGE、本用户活动索引、匹配的 `agent-calibration.json` 和 `RETRIEVAL_MIN_SCORE` 后再核对 ready 200。观察到切版时需重启装配，即使已回滚。个人库使用阶段 7.1 审批的发布包及其阈值。
 
 ### 9 个 HTTP 接口（含阶段 7.2）
+
+下表列出默认个人库契约。网页请求的范围、授权字段与长度限制见[网页搜索](#74-公开网页搜索)。
 
 下表中 `S` 代表 `/api/v1/sessions`。POST 只接受 JSON 对象，拒绝未声明字段、重复键和客户端指定的用户、历史或模型。ID 使用标准小写连字符 UUIDv4，时间为 UTC，按毫秒存储。
 
@@ -545,7 +601,7 @@ uv run --locked --offline python -B -m scripts.serve_api --help
 uv run --locked --offline python -B -m scripts.serve_api --allow-remote-context --checkpoint-sqlite
 ```
 
-MongoDB 负责占位、单飞、请求冲突、终态、历史与回放。一个已受理请求对应一条独立链。线程摘要取决于业务环境、用户、会话和请求，JSON 与 SSE 共享映射。新轮仍从 Mongo 读取最多 6 轮、6000 字符，模型和工具调用上限仍为 2 和 1。图编译一次，以异步 Saver 和 `durability="sync"` 等待每步保存。SSE 正文仍在引用校验与 Mongo 确认成功后发送。
+MongoDB 负责占位、单飞、请求冲突、终态、历史与回放。一个已受理请求对应一条独立链。线程摘要取决于业务环境、用户、会话和请求，JSON 与 SSE 共享映射。个人库问答从 Mongo 读取最多 6 轮、6000 字符的历史，网页问答不加载历史，模型和工具调用上限仍为 2 和 1。图编译一次，以异步 Saver 和 `durability="sync"` 等待每步保存。SSE 正文仍在引用校验与 Mongo 确认成功后发送。
 
 检查点只保留图边界、版本、计数和随机引用。问题、提示、历史、模型输出、工具参数、证据及错误原文只在轮内映射中暂存，每轮最多 128 个引用、估算 16 MiB。重启后不能续答，图 END 也不能证明 Mongo 已提交。该约束只针对附加的 SQLite，已完成的业务消息按原规则保存在 MongoDB。
 
@@ -604,28 +660,6 @@ try {
 ```powershell
 uv run --locked --offline pytest -q test/test_stage7_web_integration.py test/test_web_api.py
 ```
-
-## 知简前端工作区
-
-![知简的会话列表、问答区与来源面板](docs/images/frontend-workspace.png)
-
-在同一页面管理会话、查看检索进度和核对引用。点击正文中的 `[S1]` 可查看对应资料与行号。服务端校验整答并确认保存后才分块发送正文。断线后按原请求回查，不自动重发。
-
-在仓库根目录打开两个 PowerShell 终端。第一个启动本机 API，需先按阶段 6 配置 MongoDB。默认可浏览已有会话，不会调用远程模型。
-
-```powershell
-uv run --locked --offline python -B -m scripts.serve_api
-```
-
-第二个启动前端。推荐 Node.js 24 和 npm 11，首次使用或锁文件变化时运行 `npm ci`。
-
-```powershell
-Set-Location -LiteralPath .\frontend
-npm ci --no-audit --no-fund
-npm run dev
-```
-
-打开 [本机工作区](http://127.0.0.1:5173)。Vite 将限定路径转发至 `127.0.0.1:8000`。保持回环监听，密钥只放后端。真实提问须先按阶段 6 授权启动服务，并在界面逐次确认问题、必要历史和资料摘录的外发。仅需演示时按[前端说明](frontend/README.md)运行合成服务，使用 5186 端口。
 
 ## LLM 调用验证
 
@@ -726,6 +760,8 @@ Tool 模式使用测试工具 `add_numbers(123, 456)` 验证完整工具调用�
 
 ## 测试与代码质量
 
+`stage-7.4-complete` 的本机默认回归记录为 **1346 passed、2 deselected**。全量检查需要 MongoDB、Milvus 连通及同卷硬链接权限。
+
 阶段 3 集成测试：
 
 ```bash
@@ -779,7 +815,7 @@ uv run --locked --offline mypy --platform win32 .
 git diff --check
 ```
 
-阶段 6 收尾记录为 975 passed、2 deselected（823 + 152）。当前目标见阶段 7.2。
+阶段 6 收尾记录为 975 passed、2 deselected（823 + 152）。
 
 ```powershell
 uv run --locked --offline pytest test/test_dependencies.py -k 'mongodb_ping or milvus_list_collections' -v -rs
@@ -788,7 +824,7 @@ uv run --locked --offline pytest -q -rs --tb=short
 
 ### 阶段 5B 历史验收基线
 
-阶段 5B 收尾时集成 16 项，三阶段联合 44 项，5B 累计 160 项。当时默认回归为 823 passed、2 deselected。以下为历史命令，当前全量目标见阶段 7.2。慢测会加载真实本地模型，按需单独执行。
+阶段 5B 收尾时集成 16 项，三阶段联合 44 项，5B 累计 160 项。当时默认回归为 823 passed、2 deselected。以下为历史命令。慢测会加载真实本地模型，按需单独执行。
 
 ```powershell
 uv run --locked --offline pytest test/test_stage5b_integration.py -v
@@ -848,7 +884,7 @@ uv pip check
 | 7.2 | SSE 问答与断线恢复 | 已完成 |
 | 7.3 | SQLite 图边界检查点 | 已完成 |
 | 前端 MVP | 知简本机工作区 | 已完成 |
-| 7.4 | 可选网页搜索与逐次授权 | 默认关闭 |
+| 7.4 | 可选网页搜索与逐次授权 | 已完成，默认关闭 |
 
 ## 当前限制
 
@@ -868,5 +904,9 @@ uv pip check
 - `stage-5a-complete`：文档导入与 Manifest V1
 - `stage-5b-complete` 对应检索与来源引用。
 - `stage-6-complete` 对应会话持久化与本机 API，提交 `bfd4801`。
+- `stage-7.1-complete` 对应个人库发布与校准，提交 `9f0ff3c`。
+- `stage-7.2-complete` 对应 SSE 与断线回查，提交 `68d9ef7`。
+- `stage-7.3-complete` 对应 SQLite 图检查点，提交 `a6db043`。
+- `stage-7.4-complete` 对应网页搜索与会话来源隔离，提交 `62eccd7`。
 
 阶段标签用于记录开发里程碑，不代表独立的软件发行版本。
