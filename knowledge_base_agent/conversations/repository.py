@@ -220,7 +220,7 @@ class MongoConversationRepository:
             record = SessionRecord.model_validate(row, by_alias=True, by_name=False)
         except (ValueError, OverflowError):
             raise _corrupt() from None
-        if record.user_id != self._user:
+        if record.user_id != self._user or ("scope" in row and row["scope"] != "web"):
             raise _corrupt()
         return record
 
@@ -229,6 +229,8 @@ class MongoConversationRepository:
             turn = TURN_ADAPTER.validate_python(row, by_alias=True, by_name=False)
         except (ValueError, OverflowError):
             raise _corrupt() from None
+        if "scope" in row and row["scope"] != "web":
+            raise _corrupt()
         if turn.user_id != self._user or (session_id is not None and turn.session_id != session_id):
             raise _corrupt()
         return turn
@@ -255,7 +257,7 @@ class MongoConversationRepository:
             if row is None:
                 raise _write_error() from None
             winner = self._session(row)
-            if winner.title != record.title:
+            if winner.title != record.title or winner.scope != record.scope:
                 raise ConversationError(
                     "创建键已用于不同标题", code="IDEMPOTENCY_CONFLICT"
                 ) from None
@@ -265,8 +267,10 @@ class MongoConversationRepository:
         row = self._find(self._sessions, {"_id": _uuid(session_id)})
         return self._session(row) if row is not None else None
 
-    def list_sessions(self, *, before: SessionCursor | None, limit: int) -> list[SessionRecord]:
-        query: _Row = {}
+    def list_sessions(
+        self, *, before: SessionCursor | None, limit: int, web: bool = False
+    ) -> list[SessionRecord]:
+        query: _Row = {"scope": "web" if web else {"$exists": False}}
         if before is not None:
             cursor = _validated(SessionCursor, before)
             query["$or"] = [
@@ -285,7 +289,7 @@ class MongoConversationRepository:
         # 不能依据驱动错误文本推断发生冲突的索引。
         same = self.get_request(pending.session_id, pending.request_id)
         if same is not None:
-            if same.query_sha256 != pending.query_sha256:
+            if same.scope != pending.scope or same.query_sha256 != pending.query_sha256:
                 return ConversationError("请求键已用于其他问题", code="IDEMPOTENCY_CONFLICT")
             if isinstance(same, ProcessingTurn):
                 return ConversationError("请求正在处理", code="REQUEST_IN_PROGRESS")
@@ -304,7 +308,8 @@ class MongoConversationRepository:
         claim = _validated(TurnClaim, claim)
         if claim.user_id != self._user:
             raise _invalid()
-        if self.get_session(claim.session_id) is None:
+        session = self.get_session(claim.session_id)
+        if session is None or session.scope != claim.scope:
             raise ConversationError("会话不存在", code="SESSION_NOT_FOUND")
         self._require_indexes()
         last = self._find(self._turns, {"session_id": claim.session_id}, sort=[("turn_no", -1)])
@@ -336,7 +341,10 @@ class MongoConversationRepository:
     ) -> list[CompletedTurn]:
         if before_turn is None:
             raise _invalid()
-        return self._history(session_id, before_turn, limit)
+        history = self._history(session_id, before_turn, limit)
+        if any(t.scope != "knowledge" for t in history):
+            raise _corrupt()
+        return history
 
     def page_completed(
         self, session_id: str, *, before_turn: int | None, limit: int
@@ -369,6 +377,7 @@ class MongoConversationRepository:
             raise _invalid() from None
         self._require_indexes()
         guard = {
+            "scope": "web" if record.scope == "web" else {"$exists": False},
             "_id": record.turn_id,
             "user_id": self._user,
             "session_id": record.session_id,
@@ -406,6 +415,9 @@ class MongoConversationRepository:
             for row in page:
                 item = self._turn(row)
                 if not isinstance(item, ProcessingTurn):
+                    raise _corrupt()
+                session = self.get_session(item.session_id)
+                if session is None or item.scope != session.scope:
                     raise _corrupt()
                 query["_id"] = {"$gt": item.turn_id}
                 yield item

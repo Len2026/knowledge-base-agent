@@ -78,7 +78,14 @@ class _Record(BaseModel):
     )
 
 
-class SessionRecord(_Record):
+class _Scoped(_Record):
+    # 原始个人库文档和写回的终态均省略范围字段。
+    scope: Literal["knowledge", "web"] = Field(
+        default="knowledge", exclude_if=lambda v: v == "knowledge"
+    )
+
+
+class SessionRecord(_Scoped):
     """创建时由服务层填入默认标题，读取缺失标题的记录应失败。"""
 
     session_id: UUID4String = Field(alias="_id")
@@ -128,6 +135,31 @@ def _freeze_array(value: object) -> object:
     return tuple(value) if isinstance(value, list) else value
 
 
+class WebSourceSnapshot(_Record):
+    kind: Literal["web"]
+    ref: Literal["S1", "S2", "S3", "S4", "S5"]
+    title: str = Field(min_length=1, max_length=160, repr=False)
+    url: str = Field(min_length=1, max_length=2048, repr=False)
+    excerpt: str = Field(min_length=1, max_length=240, repr=False)
+    retrieved_at: str = Field(
+        pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$"
+    )
+
+    @model_validator(mode="after")
+    def validate_web(self) -> Self:
+        from knowledge_base_agent.integrations.web_search.policy import Candidate
+
+        datetime.fromisoformat(self.retrieved_at)
+        if Candidate.parse(self.title, self.url, self.excerpt) != Candidate(
+            self.title, self.url, self.excerpt
+        ):
+            raise ValueError("网页来源无效")
+        return self
+
+
+Source = SourceSnapshot | WebSourceSnapshot
+
+
 class Message(_Record):
     message_id: UUID4String
     seq: PositiveInt
@@ -135,11 +167,11 @@ class Message(_Record):
     content: Text = Field(repr=False)
     created_at: Timestamp
     sources: Annotated[
-        tuple[SourceSnapshot, ...], BeforeValidator(_freeze_array), Field(max_length=5, repr=False)
+        tuple[Source, ...], BeforeValidator(_freeze_array), Field(max_length=5, repr=False)
     ]
 
     @field_serializer("sources")
-    def serialize_sources(self, sources: tuple[SourceSnapshot, ...]) -> list[SourceSnapshot]:
+    def serialize_sources(self, sources: tuple[Source, ...]) -> list[Source]:
         return list(sources)
 
     @model_validator(mode="after")
@@ -152,9 +184,17 @@ class Message(_Record):
             _trimmed(self.content)
         if len({s.ref for s in self.sources}) != len(self.sources):
             raise ValueError("来源编号重复")
-        if len({s.chunk_id for s in self.sources}) != len(self.sources):
+        local = [s for s in self.sources if isinstance(s, SourceSnapshot)]
+        web = [s for s in self.sources if isinstance(s, WebSourceSnapshot)]
+        if (
+            (local and web)
+            or len({w.url for w in web}) != len(web)
+            or len({w.retrieved_at for w in web}) > 1
+        ):
+            raise ValueError("来源混用或网页快照不一致")
+        if len({s.chunk_id for s in local}) != len(local):
             raise ValueError("来源片段重复")
-        if len({s.build_id for s in self.sources}) > 1:
+        if len({s.build_id for s in local}) > 1:
             raise ValueError("来源构建版本不一致")
         return self
 
@@ -213,10 +253,15 @@ FailureCode = Literal[
     "SEARCH_BUSY",
     "SEARCH_CLOSED",
     "SEARCH_RESULT_INVALID",
+    "WEB_SEARCH_DENIED",
+    "WEB_SEARCH_TIMEOUT",
+    "WEB_SEARCH_UNAVAILABLE",
+    "WEB_SEARCH_RATE_LIMIT",
+    "WEB_SEARCH_INVALID_RESPONSE",
 ]
 
 
-class TurnClaim(_Record):
+class TurnClaim(_Scoped):
     """申请占位的身份信息。仓储分配 turn_no，正文只在完成时写入。"""
 
     turn_id: UUID4String = Field(alias="_id")
@@ -267,6 +312,27 @@ class CompletedTurn(_FinishedTurn):
             raise ValueError("消息顺序与轮次不匹配")
         if (user.created_at, assistant.created_at) != (self.started_at, self.finished_at):
             raise ValueError("消息时间与轮次时间不一致")
+        if any(
+            isinstance(s, WebSourceSnapshot) != (self.scope == "web") for s in assistant.sources
+        ):
+            raise ValueError("来源类型与会话不符")
+        if self.scope == "web":
+            from knowledge_base_agent.agent.citations import scan_citations
+            from knowledge_base_agent.agent.web import WEB_INSUFFICIENT
+            from knowledge_base_agent.core.exceptions import AppError
+            from knowledge_base_agent.integrations.web_search.policy import check_query
+
+            try:
+                check_query(user.content)
+                refs, has_text = scan_citations(assistant.content)
+            except AppError:
+                raise ValueError("网页问题或引用异常") from None
+            if (
+                refs != tuple(s.ref for s in assistant.sources)
+                or not has_text
+                or bool(refs) == (assistant.content == WEB_INSUFFICIENT)
+            ):
+                raise ValueError("网页回答与来源不一致")
         if self.query_sha256 != query_digest(user.content):
             raise ValueError("问题与受理时的摘要不匹配")
         return self

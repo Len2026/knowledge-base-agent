@@ -1,3 +1,5 @@
+import { web, safeSource, insufficient } from "./scope";
+import { matchesCitations } from "../markdown/citations";
 import { z } from "zod";
 export const id = z
   .string()
@@ -18,7 +20,7 @@ const text = z.string().refine((s) => valid(s, Number.MAX_SAFE_INTEGER));
 const hash = z.string().regex(/^[0-9a-f]{64}$/);
 const digits = z.string().regex(/^[1-9]\d{0,18}$/);
 const ref = z.string().regex(/^S[1-5]$/);
-export const source = z
+const localSource = z
   .strictObject({
     ref,
     file_name: text,
@@ -43,15 +45,33 @@ export const source = z
       chars(s.excerpt) ===
         Math.min(240, Number(BigInt(s.end_char) - BigInt(s.start_char))),
   );
+const webSource = z.strictObject({
+  kind: z.literal("web"),
+  ref,
+  title: text.refine((v) => chars(v) <= 160),
+  url: z.string().max(2048).refine(safeSource),
+  excerpt: text.refine((v) => chars(v) <= 240),
+  retrieved_at: z.iso.datetime({ precision: 3 }),
+});
+export const source = web ? webSource : localSource;
 const sources = z
   .array(source)
   .max(5)
   .refine(
     (a) =>
       new Set(a.map((x) => x.ref)).size === a.length &&
-      new Set(a.map((x) => x.chunk_id)).size === a.length &&
-      new Set(a.map((x) => x.build_id)).size <= 1,
+      new Set(a.map((x) => ("url" in x ? x.url : x.chunk_id))).size ===
+        a.length &&
+      new Set(a.map((x) => ("url" in x ? x.retrieved_at : x.build_id))).size <=
+        1,
   );
+function validWeb(body: string, items: Source[]) {
+  return (
+    !web ||
+    ((body === insufficient) === (items.length === 0) &&
+      matchesCitations(body, items))
+  );
+}
 export const session = z.strictObject({
   session_id: id,
   title: text.refine((t) => valid(t, 80)),
@@ -75,7 +95,9 @@ export const message = z
   .refine(
     (m) =>
       m.seq === 2 * m.turn_no - (m.role === "user" ? 1 : 0) &&
-      (m.role === "assistant" || (!m.sources.length && valid(m.content, 2000))),
+      (m.role === "assistant"
+        ? validWeb(m.content, m.sources)
+        : !m.sources.length && valid(m.content, web ? 256 : 2000)),
   );
 export const history = z
   .strictObject({
@@ -112,6 +134,7 @@ export const result = z
   })
   .refine(
     (r) =>
+      validWeb(r.answer, r.sources) &&
       r.user_message_id !== r.assistant_message_id &&
       r.user_seq === 2 * r.turn_no - 1 &&
       r.assistant_seq === 2 * r.turn_no,

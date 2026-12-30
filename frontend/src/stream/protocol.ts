@@ -1,3 +1,4 @@
+import { web, insufficient as refusal } from "../api/scope";
 import { matchesCitations } from "../markdown/citations";
 import { z } from "zod";
 import {
@@ -10,12 +11,12 @@ import {
 } from "../api/contracts";
 import { ensure } from "./decode";
 const common = {
-  v: z.literal(1),
+  v: z.literal(web ? 2 : 1),
   session_id: id,
   request_id: id,
   seq: z.int().positive(),
 };
-const name = z.literal("knowledge_search");
+const name = z.literal(web ? "web_search" : "knowledge_search");
 const rules = {
   start: z.strictObject({
     ...common,
@@ -84,8 +85,7 @@ export function protocol(
       );
       ensure(replayed ? seq === 2 : stage === "receiving" && r.answer === text);
       if (!replayed) {
-        const insufficient =
-          r.answer === "当前知识库没有足够依据回答这个问题。";
+        const insufficient = r.answer === refusal;
         if (empty) ensure(insufficient);
         ensure(
           legacy || insufficient ? !r.sources.length : r.sources.length > 0,
@@ -113,7 +113,10 @@ export function protocol(
         empty = stage === "no_evidence";
       } else {
         ensure(event === "delta" && stage !== "search");
-        if (stage === "accepted") legacy = true;
+        if (stage === "accepted") {
+          ensure(!web);
+          legacy = true;
+        }
         text += rules.delta.parse(body).text;
         ensure(text.length <= 1048576);
         stage = "receiving";

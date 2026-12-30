@@ -78,15 +78,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="在已获许可的问答服务启用图边界存储，不授予外发许可",
     )
+    parser.add_argument(
+        "--allow-web-search", action="store_true", help="允许装配网页搜索，仍须模型及逐次授权"
+    )
     args = parser.parse_args(argv)
+    if args.allow_web_search and not args.allow_remote_context:
+        parser.error("网页搜索需要远程上下文许可")
     try:
         with quiet_console():
             cfg = load_settings()
             host = loopback(cfg.app.api_host)
-            if args.checkpoint_sqlite:
+            if args.checkpoint_sqlite or args.allow_web_search:
                 app = create_app(
                     runtime_factory=lambda: open_chat_runtime(
-                        cfg, allow_remote_context=args.allow_remote_context, checkpoint_sqlite=True
+                        cfg,
+                        allow_remote_context=args.allow_remote_context,
+                        checkpoint_sqlite=args.checkpoint_sqlite,
+                        **({"allow_web_search": True} if args.allow_web_search else {}),
                     )
                 )
             else:

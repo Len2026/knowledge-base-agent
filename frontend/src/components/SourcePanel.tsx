@@ -1,3 +1,4 @@
+import { safeSource } from "../api/scope";
 import { useEffect, useRef } from "react";
 import { motion } from "motion/react";
 import type { Source } from "../api/contracts";
@@ -32,10 +33,30 @@ export function SourcePanel({
     >
       <h3 className="text-sm font-semibold">
         <span className="text-primary mr-2">{s.ref}</span>
-        {s.file_name}
+        {"kind" in s ? s.title : s.file_name}
       </h3>
       <p className="text-xs text-muted my-2">
-        {s.section && s.section + " · "}第 {s.start_line}–{s.end_line} 行
+        {"kind" in s ? (
+          <>
+            {safeSource(s.url) && (
+              <a
+                href={s.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-primary underline break-all"
+              >
+                {new URL(s.url).hostname} ↗
+              </a>
+            )}
+            <time className="block mt-1" dateTime={s.retrieved_at}>
+              检索于 {new Date(s.retrieved_at).toLocaleString()}
+            </time>
+          </>
+        ) : (
+          <>
+            {s.section && s.section + " · "}第 {s.start_line}–{s.end_line} 行
+          </>
+        )}
       </p>
       <blockquote className="whitespace-pre-wrap text-sm leading-6">
         {s.excerpt}

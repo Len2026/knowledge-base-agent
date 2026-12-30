@@ -22,9 +22,11 @@ from knowledge_base_agent.agent.state import (
     AgentState,
     build_initial_state,
 )
+from knowledge_base_agent.agent.web import WEB_PROMPT, resolve_web, strategy
 from knowledge_base_agent.checkpoints.saver import BoundarySaver
 from knowledge_base_agent.checkpoints.scope import require
 from knowledge_base_agent.core.exceptions import AgentError
+from knowledge_base_agent.integrations.web_search.port import WebGrant
 from knowledge_base_agent.llm.client import LLMClient
 from knowledge_base_agent.tools.executor import ToolExecutor, evidence_run
 
@@ -156,6 +158,7 @@ def _build_agent_result(
     state: AgentState,
     policy: RetrievalPolicy | None,
     run_id: str,
+    grant: WebGrant | None = None,
 ) -> AgentResult:
     """校验最终模型回答， 并转化为对外业务结果。"""
 
@@ -170,7 +173,9 @@ def _build_agent_result(
 
         if isinstance(content, str) and content.strip():
             sources: list[dict[str, str]] = []
-            if policy is not None:
+            if grant is not None:
+                content, sources = resolve_web(state, content, grant, run_id)
+            elif policy is not None:
                 content, sources = resolve_citations(state, content, policy, run_id)
             return AgentResult(
                 session_id=state["session_id"],
@@ -200,11 +205,15 @@ class KnowledgeAgent:
         executor: ToolExecutor,
         *,
         retrieval: RetrievalPolicy | None = None,
+        web_enabled: bool = False,
         checkpoint: BoundarySaver | None = None,
     ) -> None:
         """构建并持有可复用的 Agent 编译图。"""
 
         self._retrieval = retrieval
+        self.web_enabled = (
+            web_enabled is True and retrieval is not None and retrieval.require_search
+        )
         self.checkpoint = checkpoint
         if checkpoint is None:
             self._graph = build_agent_graph(client, executor)
@@ -231,13 +240,19 @@ class KnowledgeAgent:
             if _tracing_v2_is_enabled():
                 raise AgentError("检索模式不允许外部跟踪", code="AGENT_TRACING_ENABLED")
             prompt = REQUIRED_SEARCH_PROMPT if policy.require_search else RETRIEVAL_SYSTEM_PROMPT
+            if context.scope == "web":
+                prompt = WEB_PROMPT
             initial_state = build_initial_state(context, system_prompt=prompt)
             if initial_state["user_id"] != policy.user_id:
                 raise AgentError("请求用户与知识库不符", code="AGENT_USER_MISMATCH")
 
         # 图可能原地修改输入消息。先保留独立副本，空历史沿用原校验路径。
         inputs = initial_state["messages"]
-        prefix = tuple(m.model_copy(deep=True) for m in inputs) if len(inputs) > 2 else ()
+        prefix = (
+            tuple(m.model_copy(deep=True) for m in inputs)
+            if len(inputs) > 2 or context.scope == "web"
+            else ()
+        )
         config: RunnableConfig = {
             "recursion_limit": GRAPH_RECURSION_LIMIT,
         }
@@ -247,18 +262,21 @@ class KnowledgeAgent:
         run_id = uuid4().hex if policy else ""
         token = evidence_run.set(run_id or None)
         try:
-            saver = self.checkpoint
-            if saver is None:
-                raw_result: object = await self._graph.ainvoke(initial_state, config=config)
-            else:
-                async with saver.turn(context.session_id, context.request_id) as thread:
-                    config["configurable"] = thread["configurable"]
-                    raw_result = await self._graph.ainvoke(
-                        initial_state, config=config, durability="sync"
-                    )
-                    # 在释放轮内引用前核对最终边界，答案仍取原图并走原有引用校验。
-                    last = await saver.aget_tuple(config)
-                    require(last is not None and last.checkpoint["channel_values"] == raw_result)
+            with strategy(context, run_id, self.web_enabled):
+                saver = self.checkpoint
+                if saver is None:
+                    raw_result: object = await self._graph.ainvoke(initial_state, config=config)
+                else:
+                    async with saver.turn(context.session_id, context.request_id) as thread:
+                        config["configurable"] = thread["configurable"]
+                        raw_result = await self._graph.ainvoke(
+                            initial_state, config=config, durability="sync"
+                        )
+                        # 在释放轮内引用前核对最终边界，答案仍取原图并走原有引用校验。
+                        last = await saver.aget_tuple(config)
+                        require(
+                            last is not None and last.checkpoint["channel_values"] == raw_result
+                        )
 
         except GraphRecursionError as exc:
             error_code = "AGENT_RECURSION_LIMIT_EXCEEDED"
@@ -283,7 +301,7 @@ class KnowledgeAgent:
 
         if prefix:
             final_state = _current_turn_view(final_state, prefix)
-        result = _build_agent_result(final_state, policy, run_id)
+        result = _build_agent_result(final_state, policy, run_id, context.web_grant)
 
         logger.debug("KnowledgeAgent run completed")
 

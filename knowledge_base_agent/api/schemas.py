@@ -14,7 +14,7 @@ from knowledge_base_agent.conversations.models import (
     Message,
     SessionCursor,
     SessionRecord,
-    SourceSnapshot,
+    Source,
     Text,
     Timestamp,
     Title,
@@ -42,6 +42,10 @@ class ChatIn(_Schema):
     request_id: UUID4String
     query: Annotated[Text, Field(max_length=MAX_QUERY_CHARS), BeforeValidator(_strip)]
     allow_remote_context: bool = False
+
+
+class WebChatIn(ChatIn):
+    allow_web_search: bool = False
 
 
 class SessionOut(_Schema):
@@ -79,7 +83,7 @@ class SessionPage(_Schema):
 
 
 # 沿用 6.1 的不可变 13 字段快照，保持 5B 首次引用顺序和数字字符串。
-SourceOut = SourceSnapshot
+SourceOut = Source
 Sources = Annotated[tuple[SourceOut, ...], Field(max_length=5)]
 
 

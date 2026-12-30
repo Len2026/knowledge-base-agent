@@ -26,7 +26,9 @@ class ConversationRepository(Protocol):
 
     def get_session(self, session_id: str) -> SessionRecord | None: ...
 
-    def list_sessions(self, *, before: SessionCursor | None, limit: int) -> list[SessionRecord]:
+    def list_sessions(
+        self, *, before: SessionCursor | None, limit: int, web: bool = False
+    ) -> list[SessionRecord]:
         """按 (created_at, _id) 降序，排除游标本身。"""
         ...
 

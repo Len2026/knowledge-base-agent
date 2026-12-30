@@ -30,6 +30,12 @@ _UUID: TypeAdapter[str] = TypeAdapter(UUID4String)
 # 6.4 将已受理的失败归一为 ConversationError。预检也可能直接返回原领域异常。
 _CONVERSATION: dict[str, tuple[int, Action]] = {
     "VALIDATION_ERROR": (422, "fix_input"),
+    "WEB_SEARCH_NOT_READY": (503, "check_service"),
+    "WEB_SEARCH_UNAVAILABLE": (503, "check_request"),
+    "WEB_SEARCH_TIMEOUT": (504, "check_request"),
+    "WEB_SEARCH_RATE_LIMIT": (429, "check_request"),
+    "WEB_SEARCH_INVALID_RESPONSE": (502, "new_request"),
+    "WEB_SEARCH_DENIED": (403, "fix_input"),
     "SESSION_NOT_FOUND": (404, "fix_input"),
     "REQUEST_NOT_FOUND": (404, "fix_input"),
     "SESSION_BUSY": (409, "retry_same"),
@@ -42,7 +48,9 @@ _CONVERSATION: dict[str, tuple[int, Action]] = {
     "ANSWER_TOO_LARGE": (502, "new_request"),
 }
 _GROUPS: tuple[tuple[type[AppError], int, set[str]], ...] = (
-    (AgentError, 403, {"REMOTE_CONTEXT_DENIED"}),
+    (AgentError, 403, {"REMOTE_CONTEXT_DENIED", "WEB_SEARCH_DENIED"}),
+    (ToolError, 403, {"WEB_SEARCH_DENIED", "REMOTE_CONTEXT_DENIED"}),
+    (ToolError, 422, {"VALIDATION_ERROR"}),
     (AgentError, 503, {"AGENT_TRACING_ENABLED"}),
     (
         AgentError,
@@ -120,6 +128,7 @@ _MESSAGES = {
     504: "本次请求超时，请先查询原请求状态。",
 }
 _CONFLICTS = {
+    "WEB_SEARCH_DENIED": "请明确授权本次网页搜索。",
     "REQUEST_IN_PROGRESS": "本次提问正在处理，请查询请求状态。",
     "SESSION_BUSY": "当前会话有其他问题正在处理。",
     "IDEMPOTENCY_CONFLICT": "此标识已经用于不同的请求内容。",
@@ -149,7 +158,7 @@ def _classify(exc: Exception, has_request: bool) -> tuple[int, str, Action]:
         for kind, status, allowed in _GROUPS:
             if not isinstance(exc, (kind, ConversationError)) or code not in allowed:
                 continue
-            if status == 403:
+            if status in (403, 422):
                 return status, code, "fix_input"
             if status == 502:
                 return status, code, "new_request"
@@ -172,7 +181,7 @@ def project_error(exc: Exception, request_id: object) -> tuple[int, ErrorDetail]
     if isinstance(exc, RequestFailed) and exc.cause_code in get_args(FailureCode):
         cause = exc.cause_code
     if status >= 500:
-        logger.warning("http status=%d code=%s request_id=%s", status, code, rid)
+        logger.warning("http status=%d code=%s", status, code)
     return status, ErrorDetail(
         code=code,
         message=_CONFLICTS.get(code, _MESSAGES[status]),

@@ -1,3 +1,4 @@
+import { insufficient } from "../api/scope";
 import { citationMarkers, matchesCitations } from "./citations";
 import { decodeString } from "micromark-util-decode-string";
 import Markdown from "react-markdown";
@@ -154,7 +155,7 @@ export function Answer({ body, sources, open }: Props) {
             {sources.length} 条来源
           </Button>
         )}
-        {body === "当前知识库没有足够依据回答这个问题。" && !sources.length && (
+        {body === insufficient && !sources.length && (
           <small className="text-muted">证据不足</small>
         )}
         <Button

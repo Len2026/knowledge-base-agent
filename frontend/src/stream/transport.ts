@@ -1,3 +1,4 @@
+import { web, limit } from "../api/scope";
 import { send, problem } from "../api/http";
 import { one } from "../api/sessions";
 import { id, valid, strip } from "../api/contracts";
@@ -8,6 +9,7 @@ export type Approved = {
   rid: string;
   query: string;
   approved: true;
+  allowWeb?: true;
 };
 export async function deliver(
   input: Approved,
@@ -18,7 +20,8 @@ export async function deliver(
   ensure(
     input.approved === true &&
       id.safeParse(rid).success &&
-      valid(query, 2000) &&
+      (web ? input.allowWeb === true : input.allowWeb === undefined) &&
+      valid(query, limit) &&
       query === strip(query),
   );
   const consume = protocol(sid, rid, onProgress);
@@ -38,7 +41,12 @@ export async function deliver(
   try {
     const r = await send(
       one(sid) + "/messages/stream",
-      { request_id: rid, query, allow_remote_context: true },
+      {
+        request_id: rid,
+        query,
+        allow_remote_context: true,
+        ...(web ? { allow_web_search: true } : {}),
+      },
       stop.signal,
       true,
     );

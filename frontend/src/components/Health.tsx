@@ -1,9 +1,14 @@
+import { area } from "../api/scope";
 import { useQuery } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
 import { health } from "../api/http";
 import { Button } from "./ui/button";
 export function useHealth() {
-  return useQuery({ queryKey: ["health"], queryFn: health, staleTime: 10000 });
+  return useQuery({
+    queryKey: ["health", area],
+    queryFn: health,
+    staleTime: 10000,
+  });
 }
 export function Health() {
   const { data, isError, isFetching, refetch } = useHealth();

@@ -26,7 +26,10 @@ def _matches(row: Row, query: Row) -> bool:
             if not any(_matches(row, branch) for branch in expected):
                 return False
         elif isinstance(expected, dict):
-            if set(expected) == {"$lt"}:
+            if set(expected) == {"$exists"}:
+                if (key in row) != expected["$exists"]:
+                    return False
+            elif set(expected) == {"$lt"}:
                 if not actual < expected["$lt"]:
                     return False
             elif set(expected) == {"$gt"}:

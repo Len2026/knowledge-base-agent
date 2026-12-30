@@ -1,3 +1,4 @@
+import { scoped } from "./scope";
 import { z } from "zod";
 import * as c from "./contracts";
 export class ApiError extends Error {
@@ -18,7 +19,7 @@ export function send(
   signal?: AbortSignal,
   stream = false,
 ) {
-  return fetch(path, {
+  return fetch(scoped(path), {
     method: body ? "POST" : "GET",
     mode: "same-origin",
     cache: "no-store",

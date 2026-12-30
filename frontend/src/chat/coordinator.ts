@@ -1,3 +1,4 @@
+import { web, area, limit } from "../api/scope";
 import { create } from "zustand";
 import { z } from "zod";
 import {
@@ -35,7 +36,9 @@ export type Turn = {
   result?: Result;
   replay?: boolean;
 };
-const key = "knowledge-agent:8000:pending:v1";
+const key = web
+  ? "knowledge-agent:8000:pending:web:v2"
+  : "knowledge-agent:8000:pending:v1";
 export function restore(): Record<string, Turn> {
   try {
     const pairs = z
@@ -243,6 +246,12 @@ const messages: Record<string, string> = {
   INTERRUPTED: "原请求已中断，未保存完整问答",
   AGENT_SEARCH_REQUIRED: "本轮没有完成必要的知识库检索",
   AGENT_INVALID_CITATION: "引用校验未通过，未保存回答",
+  WEB_SEARCH_NOT_READY: "网页搜索未启用，请检查服务设置",
+  WEB_SEARCH_DENIED: "本次网页搜索尚未获准",
+  WEB_SEARCH_TIMEOUT: "网页搜索超时，请先核对原请求",
+  WEB_SEARCH_RATE_LIMIT: "搜索服务限流，请稍后再试",
+  WEB_SEARCH_INVALID_RESPONSE: "搜索结果格式异常",
+  WEB_SEARCH_UNAVAILABLE: "网页搜索服务暂不可用",
   REMOTE_CONTEXT_DENIED: "外发许可未通过，请检查服务和本次授权",
   IDEMPOTENCY_CONFLICT: "原请求与本题内容不同，请核对历史",
   LLM_RATE_LIMIT: "模型服务限流，请稍后再提问",
@@ -258,11 +267,12 @@ export function propose(sid: string, original = false) {
   const t = now().turns[sid];
   if (!chat || active(t) || capacity(now().turns) || running.has(sid)) return;
   const query = original ? t?.query : strip(now().drafts[sid] ?? "");
-  if (!query || !valid(query, 2000) || (original && t?.phase !== "retry"))
+  if (!query || !valid(query, limit) || (original && t?.phase !== "retry"))
     return;
   return {
     sid,
     query,
+    area,
     reuse:
       original || (t?.phase === "retry" && query === t.query)
         ? t.rid
@@ -276,6 +286,7 @@ export async function confirmOnce(intent: Proposal) {
   const fresh = propose(sid, !!reuse);
   if (
     !fresh ||
+    fresh.area !== intent.area ||
     fresh.query !== query ||
     fresh.reuse !== reuse ||
     consumed.has(intent)
@@ -291,7 +302,13 @@ export async function confirmOnce(intent: Proposal) {
   if (strip(now().drafts[sid] ?? "") === query) draft(sid, "");
   try {
     const terminal = await deliver(
-      { sid, rid, query, approved: true },
+      {
+        sid,
+        rid,
+        query,
+        approved: true,
+        ...(web ? { allowWeb: true as const } : {}),
+      },
       controller,
       (p) => change(t, { phase: p.stage, turn: p.turn, text: p.text }),
     );

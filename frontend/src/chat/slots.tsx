@@ -1,3 +1,4 @@
+import { web, limit } from "../api/scope";
 import { useEffect, useState, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowUp, ShieldCheck, Square } from "lucide-react";
@@ -37,7 +38,7 @@ const labels: Record<Turn["phase"], string> = {
   sending: "正在发送",
   accepted: "已受理，正在准备检索",
   replay: "正在读取已保存的回答",
-  search: "正在检索知识库",
+  search: web ? "正在搜索公开网页" : "正在检索知识库",
   hits: "检索完成，正在整理回答",
   no_evidence: "未找到可用证据，正在确认结果",
   receiving: "正在接收已保存的回答",
@@ -197,7 +198,7 @@ export function Composer({
     cancel = useRef<HTMLButtonElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const blocked = !ready?.chat_ready || active(t) || capacity(turns);
-  const disabled = blocked || !valid(value, 2000);
+  const disabled = blocked || !valid(value, limit);
   function dismiss() {
     ask(undefined);
     requestAnimationFrame(() => input.current?.focus());
@@ -228,7 +229,13 @@ export function Composer({
           aria-label="输入问题"
           rows={2}
           ref={input}
-          placeholder={ready?.chat_ready ? "向个人知识库提问…" : "问答尚未启用"}
+          placeholder={
+            ready?.chat_ready
+              ? web
+                ? "输入完整的网页搜索问题…"
+                : "向个人知识库提问…"
+              : "问答尚未启用"
+          }
           value={value}
           disabled={!ready?.chat_ready || active(t)}
           className="w-full max-h-40 resize-none p-1 text-[15px] focus-visible:outline-none"
@@ -252,8 +259,8 @@ export function Composer({
               ? "并发已满，请等待"
               : "逐次确认外发"}
           </span>
-          <span className={value && !valid(value, 2000) ? "text-primary" : ""}>
-            {chars(strip(value))} / 2000
+          <span className={value && !valid(value, limit) ? "text-primary" : ""}>
+            {chars(strip(value))} / {limit}
           </span>
           <Button
             size="icon"
@@ -266,7 +273,9 @@ export function Composer({
         </div>
       </div>
       <p className="text-center text-xs text-muted mt-2">
-        回答提交后分块显示，请结合引用核对内容。
+        {web
+          ? "仅发送当前问题，不附带历史或个人库资料。"
+          : "回答提交后分块显示，请结合引用核对内容。"}
       </p>
       {intent && (
         <Dialog open onOpenChange={(v) => !v && dismiss()}>
@@ -284,8 +293,9 @@ export function Composer({
               {intent.query}
             </blockquote>
             <DialogDescription className="text-sm my-5 text-muted leading-6">
-              将本次问题、必要的历史对话（最多 6 轮、共 6000
-              字符）及检索到的资料片段发送给服务端配置的远程模型，可能产生费用。仅授权本次发送。
+              {web
+                ? "将以上完整问题发送给 Tavily 和当前远程模型，并将搜索标题与摘要发送给模型。不会附带历史或个人库资料。可能产生费用，仅同意本次发送。"
+                : "将本次问题、必要的历史对话（最多 6 轮、共 6000 字符）及检索到的资料片段发送给服务端配置的远程模型，可能产生费用。仅授权本次发送。"}
             </DialogDescription>
             <div className="flex justify-end gap-2">
               <Button ref={cancel} variant="outline" onClick={dismiss}>
@@ -298,7 +308,7 @@ export function Composer({
                   void confirmOnce(intent);
                 }}
               >
-                确认并发送一次
+                {web ? "同意并搜索一次" : "确认并发送一次"}
               </Button>
             </div>
           </DialogContent>

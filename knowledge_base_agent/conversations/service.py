@@ -3,9 +3,10 @@
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
+from copy import copy
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 from uuid import uuid4
 
 from pydantic import TypeAdapter, ValidationError
@@ -38,6 +39,7 @@ from knowledge_base_agent.core.exceptions import (
     RepositoryError,
 )
 from knowledge_base_agent.documents.models import UUID4String
+from knowledge_base_agent.integrations.web_search.port import WebGrant
 
 _T = TypeVar("_T")
 _UUID: TypeAdapter[str] = TypeAdapter(UUID4String)
@@ -150,6 +152,7 @@ class ChatService:
         *,
         user_id: str,
         agent: AgentProtocol | None = None,
+        web_enabled: bool = False,
         preflight: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         if not user_id.strip() or "\x00" in user_id:
@@ -157,8 +160,16 @@ class ChatService:
         self._repo = repository
         self._user = user_id
         self._agent = agent
+        self.web_enabled = web_enabled is True
+        self._scope: Literal["knowledge", "web"] = "knowledge"
         self._preflight = preflight
         self._active: dict[str, tuple[str, str]] = {}
+
+    def web_view(self) -> "ChatService":
+        """同一服务的网页入口。共享仓储、模型与全局在途表，不修改正在执行的请求。"""
+        view = copy(self)
+        view._scope = "web"
+        return view
 
     async def create_session(
         self, creation_id: str, *, title: str = DEFAULT_TITLE
@@ -170,6 +181,7 @@ class ChatService:
                 {
                     "_id": str(uuid4()),
                     "user_id": self._user,
+                    "scope": self._scope,
                     "creation_id": creation_id,
                     "title": title.strip(),
                     "created_at": datetime.now(UTC),
@@ -181,7 +193,12 @@ class ChatService:
 
     async def get_session(self, session_id: str) -> SessionRecord:
         record = await asyncio.to_thread(self._repo.get_session, _uuid(session_id))
-        if record is None or record.user_id != self._user or record.session_id != session_id:
+        if (
+            record is None
+            or record.scope != self._scope
+            or record.user_id != self._user
+            or record.session_id != session_id
+        ):
             raise ConversationError("会话不存在", code="SESSION_NOT_FOUND")
         return record
 
@@ -190,8 +207,10 @@ class ChatService:
     ) -> list[SessionRecord]:
         if type(limit) is not int or not 1 <= limit <= 100:
             raise _invalid()
-        page = await asyncio.to_thread(self._repo.list_sessions, before=before, limit=limit)
-        if any(s.user_id != self._user for s in page):
+        page = await asyncio.to_thread(
+            self._repo.list_sessions, before=before, limit=limit, web=self._scope == "web"
+        )
+        if any(s.user_id != self._user or s.scope != self._scope for s in page):
             raise RepositoryError("会话范围不合法", code="MONGO_READ_ERROR")
         return page
 
@@ -205,9 +224,15 @@ class ChatService:
         ):
             raise _invalid()
         await self.get_session(session_id)
-        return await asyncio.to_thread(
+        rows = await asyncio.to_thread(
             self._repo.page_completed, session_id, before_turn=before_turn, limit=limit
         )
+        if any(
+            t.scope != self._scope or t.session_id != session_id or t.user_id != self._user
+            for t in rows
+        ):
+            raise RepositoryError("轮次范围异常", code="MONGO_READ_ERROR")
+        return rows
 
     async def get_request(self, session_id: str, request_id: str) -> TurnRecord:
         _uuid(request_id)
@@ -215,13 +240,25 @@ class ChatService:
         record = await asyncio.to_thread(self._repo.get_request, session_id, request_id)
         if record is None:
             raise ConversationError("请求不存在", code="REQUEST_NOT_FOUND")
+        if (
+            record.scope != self._scope
+            or record.session_id != session_id
+            or record.request_id != request_id
+            or record.user_id != self._user
+        ):
+            raise RepositoryError("请求范围异常", code="MONGO_READ_ERROR")
         return record
 
     async def _replay(self, sid: str, rid: str, digest: str) -> ChatResult | None:
         row = await asyncio.to_thread(self._repo.get_request, sid, rid)
         if row is None:
             return None
-        if row.user_id != self._user or row.session_id != sid or row.request_id != rid:
+        if (
+            row.scope != self._scope
+            or row.user_id != self._user
+            or row.session_id != sid
+            or row.request_id != rid
+        ):
             raise RepositoryError("请求范围不合法", code="MONGO_READ_ERROR")
         if row.query_sha256 != digest:
             raise ConversationError("请求键已用于其他问题", code="IDEMPOTENCY_CONFLICT")
@@ -233,7 +270,13 @@ class ChatService:
 
     @asynccontextmanager
     async def open_turn(
-        self, session_id: str, *, request_id: str, query: str, allow_remote_context: bool = False
+        self,
+        session_id: str,
+        *,
+        request_id: str,
+        query: str,
+        allow_remote_context: bool = False,
+        allow_web_search: bool = False,
     ) -> AsyncIterator[TurnExecution]:
         """先等新轮占位或既有回放。发送方写完 start 后确认，退出时不遗留执行任务。"""
         handshake = TurnHandshake()
@@ -243,6 +286,7 @@ class ChatService:
                 request_id=request_id,
                 query=query,
                 allow_remote_context=allow_remote_context,
+                allow_web_search=allow_web_search,
                 _handshake=handshake,
             )
         )
@@ -271,6 +315,7 @@ class ChatService:
         request_id: str,
         query: str,
         allow_remote_context: bool = False,
+        allow_web_search: bool = False,
         _handshake: TurnHandshake | None = None,
     ) -> ChatResult:
         """同一用户会话内按 request_id 幂等，重放不占用模型容量。"""
@@ -281,6 +326,18 @@ class ChatService:
         if not query or "\x00" in query or len(query) > MAX_QUERY_CHARS:
             raise _invalid()
         require_consent(allow_remote_context)
+        if type(allow_web_search) is not bool or (self._scope != "web" and allow_web_search):
+            raise _invalid()
+        grant = None
+        if self._scope == "web":
+            grant = WebGrant.issue(
+                user_id=self._user,
+                session_id=sid,
+                request_id=rid,
+                query=query,
+                allow_remote_context=allow_remote_context,
+                allow_web_search=allow_web_search,
+            )
         try:
             digest = query_digest(query)
         except UnicodeError:
@@ -289,6 +346,9 @@ class ChatService:
         existing = await self._replay(sid, rid, digest)
         if existing is not None:
             return existing
+
+        if self._scope == "web" and not self.web_enabled:
+            raise ConversationError("网页服务未启用", code="WEB_SEARCH_NOT_READY")
 
         # 单事件循环中检查和占用之间没有 await。跨进程竞争仍由 Mongo 唯一索引裁决。
         active = self._active.get(sid)
@@ -306,12 +366,18 @@ class ChatService:
 
         self._active[sid] = (rid, digest)
         try:
-            return await self._execute(sid, rid, digest, query, _handshake)
+            return await self._execute(sid, rid, digest, query, _handshake, grant)
         finally:
             del self._active[sid]
 
     async def _execute(
-        self, sid: str, rid: str, digest: str, query: str, handshake: TurnHandshake | None
+        self,
+        sid: str,
+        rid: str,
+        digest: str,
+        query: str,
+        handshake: TurnHandshake | None,
+        grant: WebGrant | None,
     ) -> ChatResult:
         agent = self._agent
         if agent is None or self._preflight is None:
@@ -327,6 +393,7 @@ class ChatService:
                     "user_id": self._user,
                     "session_id": sid,
                     "request_id": rid,
+                    "scope": self._scope,
                     "query_sha256": digest,
                     "started_at": datetime.now(UTC),
                 }
@@ -352,14 +419,25 @@ class ChatService:
                         if exc.code == "REQUEST_COMPLETED":
                             raise _unknown() from None
                     raise
-                if pending is None:
+                if pending is None or pending.scope != self._scope:
                     raise _unknown()
                 if handshake is not None:
                     # 只在确定获得本轮执行权后通知。确认等待共用原有问答超时预算。
                     await handshake.claimed(sid, rid, pending.turn_no)
-                history = await _protected(asyncio.to_thread(load_history, self._repo, pending))
+                history = (
+                    ()
+                    if grant
+                    else await _protected(asyncio.to_thread(load_history, self._repo, pending))
+                )
                 context = AgentContext(
-                    session_id=sid, request_id=rid, user_id=self._user, query=query, history=history
+                    session_id=sid,
+                    request_id=rid,
+                    user_id=self._user,
+                    query=query,
+                    history=history,
+                    scope=self._scope,
+                    web_grant=grant,
+                    web_deadline=budget.when() if grant else None,
                 )
                 with observe_search(handshake.progress if handshake is not None else None):
                     result = await agent.run(context)

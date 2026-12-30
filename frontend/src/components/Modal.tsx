@@ -1,3 +1,4 @@
+import { web } from "../api/scope";
 import { useState, useRef } from "react";
 import { Button } from "./ui/button";
 import {
@@ -47,7 +48,8 @@ export function CreateSession({
       <DialogContent>
         <DialogTitle className="text-lg font-bold">新建会话</DialogTitle>
         <DialogDescription className="mt-2 text-sm text-muted">
-          标题可选，留空将使用“新会话”。
+          {web ? "网页搜索会话，每轮独立。" : "个人知识库会话。"}
+          来源创建后固定。标题可选，留空将使用“新会话”。
         </DialogDescription>
         <form
           onSubmit={(e) => {

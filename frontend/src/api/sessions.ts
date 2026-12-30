@@ -1,3 +1,4 @@
+import { area } from "./scope";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { read, ApiError } from "./http";
 import * as c from "./contracts";
@@ -19,7 +20,7 @@ export const create = (creation_id: string, title: string) =>
   read(root, c.session, { creation_id, ...(title ? { title } : {}) });
 export function useList(enabled: boolean) {
   return useInfiniteQuery({
-    queryKey: ["sessions"],
+    queryKey: ["sessions", area],
     enabled,
     initialPageParam: null as null | string,
     queryFn: ({ pageParam }) =>
@@ -34,7 +35,7 @@ export function useList(enabled: boolean) {
 }
 export function useHistory(sid: string, enabled: boolean) {
   return useInfiniteQuery({
-    queryKey: ["history", sid],
+    queryKey: ["history", sid, area],
     enabled: enabled && !!sid,
     initialPageParam: null as null | number,
     queryFn: ({ pageParam }) => getPage(sid, pageParam),

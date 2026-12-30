@@ -7,20 +7,22 @@ from copy import copy
 from threading import Event
 from typing import Any
 
-from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, ToolCall, ToolMessage
 from langchain_core.tracers.context import _tracing_v2_is_enabled
 from pymongo import MongoClient
 
 from knowledge_base_agent.agent.citations import RetrievalPolicy
 from knowledge_base_agent.agent.knowledge_agent import KnowledgeAgent
+from knowledge_base_agent.agent.web import is_web
 from knowledge_base_agent.bootstrap.knowledge_profile import read_calibration
 from knowledge_base_agent.checkpoints.saver import open_saver
 from knowledge_base_agent.checkpoints.scope import Scope
 from knowledge_base_agent.config.settings import PROJECT_ROOT, Settings
-from knowledge_base_agent.core.exceptions import AgentError, RetrievalError
+from knowledge_base_agent.core.exceptions import AgentError, RetrievalError, ToolError
 from knowledge_base_agent.documents.repository import MongoDocumentRepository, create_mongo_client
 from knowledge_base_agent.integrations.bge import BGEEmbedder, BGEReranker, BGERuntime
 from knowledge_base_agent.integrations.milvus.store import MilvusIndexStore, connect
+from knowledge_base_agent.integrations.web_search.port import WEB_TOOL, WebSearchPort
 from knowledge_base_agent.llm.client import LLMClient
 from knowledge_base_agent.llm.factory import create_chat_model
 from knowledge_base_agent.retrieval.chunking import DocumentChunker
@@ -33,9 +35,10 @@ from knowledge_base_agent.retrieval.runtime import SearchRuntime
 from knowledge_base_agent.retrieval.search_service import SearchService
 from knowledge_base_agent.retrieval.token_budget import digest
 from knowledge_base_agent.tools.evidence import SEARCH_TOOL, sha
-from knowledge_base_agent.tools.executor import ToolExecutor
+from knowledge_base_agent.tools.executor import ToolExecutor, evidence_run
 from knowledge_base_agent.tools.knowledge_search import create_knowledge_search
 from knowledge_base_agent.tools.registry import ToolRegistry
+from knowledge_base_agent.tools.web_search import create_web_search
 
 
 def require_consent(allowed: bool) -> None:
@@ -63,19 +66,44 @@ class _BoundSearch(SearchService):
             raise
 
 
+class _ScopedExecutor(ToolExecutor):
+    """双工具装配必须显式取得当轮策略，不能把丢失的上下文当作个人库。"""
+
+    @staticmethod
+    def _validate_tool_call(tool_call: ToolCall) -> tuple[str, dict[str, object], str]:
+        name, args, call_id = ToolExecutor._validate_tool_call(tool_call)
+        expected = WEB_TOOL if is_web(evidence_run.get()) else SEARCH_TOOL
+        if name != expected:
+            raise ToolError("工具与本轮范围不符", code="WEB_SEARCH_DENIED")
+        return name, args, call_id
+
+
 class _GuardedClient(LLMClient):
     """两次异步模型调用都在发送前复核绑定，防止工具执行期间切换。"""
 
     service: _BoundSearch
     finalizer: LLMClient | None = None
+    web_client: LLMClient | None = None
 
     async def ainvoke(self, messages: list[BaseMessage]) -> AIMessage:
         check_tracing()
         await asyncio.to_thread(self.service._pin)
         # 会话共用客户端，只按本轮末条消息选择模型，不能共享调用计数。
+        web = self.web_client is not None and is_web(evidence_run.get())
+        expected = WEB_TOOL if web else SEARCH_TOOL
         if self.finalizer is not None and messages and isinstance(messages[-1], ToolMessage):
+            if self.web_client is not None and messages[-1].name != expected:
+                raise AgentError("工具消息与本轮范围不符", code="WEB_SEARCH_DENIED")
             return await self.finalizer.ainvoke(messages)
-        return await super().ainvoke(messages)
+        if web and self.web_client is not None:
+            response = await self.web_client.ainvoke(messages)
+        else:
+            response = await super().ainvoke(messages)
+        if self.web_client is not None and any(
+            call.get("name") != expected for call in response.tool_calls
+        ):
+            raise AgentError("模型请求了其他范围的工具", code="WEB_SEARCH_DENIED")
+        return response
 
 
 @contextmanager
@@ -166,6 +194,7 @@ async def retrieval_agent(
     allow_remote_context: bool = False,
     require_search: bool = False,
     checkpoint_sqlite: bool = False,
+    web_port: WebSearchPort | None = None,
 ) -> AsyncIterator[KnowledgeAgent]:
     """一次装配绑定一个构建。切换活动指针后需重新装配。"""
     require_consent(allow_remote_context)
@@ -199,6 +228,16 @@ async def retrieval_agent(
             guarded.service = pinned
             if personal:
                 guarded.finalizer = LLMClient(raw)
+                if web_port is not None:
+                    web_tool = create_web_search(web_port)
+                    if settings.llm.provider == "qwen":
+                        web_model = raw.bind_tools(
+                            [web_tool], tool_choice=WEB_TOOL, reasoning_effort="none"
+                        )
+                    else:
+                        web_model = raw.bind_tools([web_tool], tool_choice=WEB_TOOL)
+                    registry.register(web_tool)
+                    guarded.web_client = LLMClient(web_model)
             client = guarded
         else:
             client = LLMClient(model)
@@ -208,7 +247,10 @@ async def retrieval_agent(
             checkpoint = await stack.enter_async_context(open_saver(scope))
         yield KnowledgeAgent(
             client,
-            ToolExecutor(registry),
+            _ScopedExecutor(registry)
+            if personal and web_port is not None
+            else ToolExecutor(registry),
             retrieval=RetrievalPolicy(user, build, require_search=personal or require_search),
             checkpoint=checkpoint,
+            web_enabled=personal and web_port is not None,
         )

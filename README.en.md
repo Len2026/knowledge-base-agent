@@ -579,6 +579,32 @@ try {
 }
 ```
 
+## 7.4 Public web search
+
+Choose web search in the sidebar before creating a session. Its source stays fixed. Personal sessions always require `knowledge_search`, even when no evidence is found. Web history is for reading only. Make each question self-contained. Changing workspaces reloads the page and clears unsent drafts. Let any active turn finish first.
+
+### Enable and authorize
+
+Web search is off by default. Back up the session database and rehearse recovery in isolation. Web turns require the existing V2 index, calibration and model checks. Keep `TAVILY_API_KEY` on the backend. A key alone enables nothing. Only after startup approval, pass both `--allow-remote-context` and `--allow-web-search` to `scripts.serve_api`. SQLite checkpoints remain optional. Readiness calls neither Tavily nor the model.
+
+Review the entire trimmed question (1–256 Unicode code points) before each submission. Confirm once only if it is public and separately authorized. Tavily and the remote model receive that question. The model also receives result numbers, titles and excerpts. Web turns exclude history and personal passages. Input checks cannot detect every secret. A dispatched request may incur charges even after a disconnect.
+
+### Protocol and recovery
+
+The same nine operations remain. Append `?scope=web` to readiness and every session operation for web sessions. Leave liveness unchanged. Access from the other scope returns 404. Both question POSTs require the JSON booleans `allow_remote_context=true` and `allow_web_search=true`. Missing consent returns 403 and invalid input returns 422. Omit the web field entirely for personal sessions.
+
+Web streams use `v=2` and `web_search`. Personal streams retain v1. The shared graph forces the selected tool on the first call and disables tools on the last. Text follows validation and commit. Web citations use `[S1]` through `[S5]`. Snapshots retain only cited results in first-use order, with the original ref, title, HTTPS URL, excerpt, UTC retrieval time and `kind=web`. Retrieval time cannot establish publication date. Insufficient evidence yields a refusal. Only an explicit link click opens the external site.
+
+Unready search returns 503, throttling 429, search timeouts 504 and invalid results or citations 502. After admission check the stream error. On disconnect use the original key with `GET /api/v1/sessions/{session_id}/requests/{request_id}?scope=web`. Never resubmit automatically. Both scopes share two in-flight slots. MongoDB owns the final state. Restart without the web flag to disable new searches while preserving reads. Keep the compatible reader when the database contains web records.
+
+### Isolated checks
+
+Run from the repository root. The tests use a synthetic index, simulated MongoDB, model transports and search provider. They exercise both model configurations with checkpoints on and off across the two cases. Live availability, cost and search quality need separate approval.
+
+```powershell
+uv run --locked --offline pytest -q test/test_stage7_web_integration.py test/test_web_api.py
+```
+
 ## Frontend workspace
 
 ![Knowledge Agent session list, conversation and source panel](docs/images/frontend-workspace.png)
@@ -822,6 +848,7 @@ uv pip check
 | 7.2 | SSE chat and disconnect recovery | Completed |
 | 7.3 | SQLite graph checkpoints | Completed |
 | Frontend MVP | Local browser workspace | Completed |
+| 7.4 | Optional web search with per-turn consent | Off by default |
 
 ## Current Limitations
 

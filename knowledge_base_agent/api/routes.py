@@ -10,7 +10,6 @@ from fastapi.routing import APIRoute
 from pydantic import BeforeValidator
 
 from knowledge_base_agent.api.schemas import (
-    ChatIn,
     ChatOut,
     CreateSessionIn,
     LiveOut,
@@ -20,6 +19,7 @@ from knowledge_base_agent.api.schemas import (
     RequestOut,
     SessionOut,
     SessionPage,
+    WebChatIn,
     decode_cursor,
     encode_cursor,
 )
@@ -55,10 +55,14 @@ class _Route(APIRoute):
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
         handle = super().get_route_handler()
         allowed = {field.alias for field in self.dependant.query_params}
+        if self.path != "/health/live":
+            allowed.add("scope")
 
         async def checked(request: Request) -> Response:
             query = request.query_params
             if len(query.multi_items()) != len(query) or not allowed.issuperset(query):
+                raise HTTPException(422)
+            if "scope" in query and not _web(request):
                 raise HTTPException(422)
             if request.method == "POST":
                 media = request.headers.getlist("content-type")
@@ -76,7 +80,12 @@ class _Route(APIRoute):
         return checked
 
 
-_READY_CODES = _UNAVAILABLE | {"MONGO_CONNECTION_ERROR", "CHAT_NOT_READY", "REMOTE_CONTEXT_DENIED"}
+_READY_CODES = _UNAVAILABLE | {
+    "WEB_SEARCH_NOT_READY",
+    "MONGO_CONNECTION_ERROR",
+    "CHAT_NOT_READY",
+    "REMOTE_CONTEXT_DENIED",
+}
 router = APIRouter(route_class=_Route)
 
 
@@ -95,9 +104,19 @@ def _runtime(request: Request) -> ChatRuntime:
     return runtime
 
 
+def _web(request: Request) -> bool:
+    return request.query_params.get("scope") == "web"
+
+
+def _permission(request: Request, body: WebChatIn) -> bool:
+    if not _web(request) and "allow_web_search" in body.model_fields_set:
+        raise HTTPException(422)
+    return body.allow_web_search
+
+
 async def _service(request: Request) -> AsyncIterator[ChatService]:
     async with _runtime(request).operation() as service:
-        yield service
+        yield service.web_view() if _web(request) else service
 
 
 _Service = Annotated[ChatService, Depends(_service, scope="function")]
@@ -110,7 +129,11 @@ async def live() -> LiveOut:
 
 @router.get("/health/ready", responses={503: {"model": ReadyOut}})
 async def ready(request: Request, response: Response) -> ReadyOut:
-    state = await _runtime(request).ready()
+    state = (
+        await _runtime(request).ready(web=True)
+        if _web(request)
+        else await _runtime(request).ready()
+    )
     code = None
     if not (state.sessions_ready and state.chat_ready):
         response.status_code = 503
@@ -173,7 +196,7 @@ async def messages(
 
 @router.post(_MESSAGES)
 async def ask(
-    session_id: UUID4String, body: ChatIn, request: Request, response: Response, chat: _Service
+    session_id: UUID4String, body: WebChatIn, request: Request, response: Response, chat: _Service
 ) -> ChatOut:
     request.state.request_id = body.request_id
     result = await chat.ask(
@@ -181,6 +204,7 @@ async def ask(
         request_id=body.request_id,
         query=body.query,
         allow_remote_context=body.allow_remote_context,
+        allow_web_search=_permission(request, body),
     )
     if result.replayed:
         response.headers["Idempotent-Replayed"] = "true"
@@ -194,12 +218,15 @@ async def ask(
     responses={200: {"content": {"text/event-stream": {"schema": {"type": "string"}}}}},
 )
 async def stream_messages(
-    session_id: UUID4String, body: ChatIn, request: Request
+    session_id: UUID4String, body: WebChatIn, request: Request
 ) -> StreamResponse:
     # 路由返回时函数作用域依赖已释放。由响应在 ASGI 调用期间借用同一个运行时。
     request.state.request_id = body.request_id
     runtime = _runtime(request)
-    return StreamResponse(runtime, session_id, body, require_search=runtime.require_search)
+    _permission(request, body)
+    return StreamResponse(
+        runtime, session_id, body, require_search=runtime.require_search, web=_web(request)
+    )
 
 
 @router.get(_ONE + "/requests/{request_id}")

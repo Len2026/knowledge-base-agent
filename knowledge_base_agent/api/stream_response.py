@@ -10,7 +10,7 @@ from starlette.types import Message, Receive, Scope, Send
 
 from knowledge_base_agent.agent.progress import SearchStep
 from knowledge_base_agent.api.errors import project_error
-from knowledge_base_agent.api.schemas import ChatIn, ErrorOut
+from knowledge_base_agent.api.schemas import ChatIn, ErrorOut, WebChatIn
 from knowledge_base_agent.api.sse import HEARTBEAT, MEDIA_TYPE, StreamFrames
 from knowledge_base_agent.bootstrap.chat_runtime import ChatRuntime
 from knowledge_base_agent.conversations.progress import TurnExecution
@@ -128,22 +128,32 @@ class StreamResponse(Response):
     """在 ASGI 调用期间借用运行时。require_search 仅由服务端策略决定。"""
 
     def __init__(
-        self, runtime: ChatRuntime, session_id: str, body: ChatIn, *, require_search: bool = True
+        self,
+        runtime: ChatRuntime,
+        session_id: str,
+        body: ChatIn,
+        *,
+        require_search: bool = True,
+        web: bool = False,
     ) -> None:
         super().__init__(media_type=MEDIA_TYPE, headers={"Cache-Control": "no-store"})
         del self.headers["content-length"]
         self._runtime = runtime
         self._session_id = session_id
         self._input = body
+        self._web = web
         self._required = require_search
 
     async def _respond(self, chat: ChatService, sender: _Sender) -> None:
         body = self._input
+        if self._web:
+            chat = chat.web_view()
         async with chat.open_turn(
             self._session_id,
             request_id=body.request_id,
             query=body.query,
             allow_remote_context=body.allow_remote_context,
+            allow_web_search=body.allow_web_search if isinstance(body, WebChatIn) else False,
         ) as turn:
             info = turn.admission
             frames = StreamFrames(
@@ -152,6 +162,7 @@ class StreamResponse(Response):
                 info.turn_no,
                 replayed=info.replayed,
                 require_search=self._required,
+                web=self._web,
             )
             headers = list(self.raw_headers)
             if info.replayed:

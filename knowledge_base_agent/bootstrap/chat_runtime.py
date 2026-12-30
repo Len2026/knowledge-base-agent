@@ -35,6 +35,7 @@ from knowledge_base_agent.core.exceptions import (
 )
 from knowledge_base_agent.documents.repository import create_mongo_client
 from knowledge_base_agent.documents.storage import LocalStorage
+from knowledge_base_agent.integrations.web_search.tavily import TavilySearch
 from knowledge_base_agent.retrieval.index_catalog import IndexCatalog
 from knowledge_base_agent.retrieval.search_service import SearchService
 
@@ -170,7 +171,7 @@ class ChatRuntime:
             if self._count == 0:
                 self._idle.set()
 
-    async def ready(self) -> Readiness:
+    async def ready(self, *, web: bool = False) -> Readiness:
         if self._stopping:
             return Readiness(False, False, "CHAT_NOT_READY")
         async with self.operation():
@@ -186,11 +187,17 @@ class ChatRuntime:
                 if exc.code not in _UNAVAILABLE:
                     raise
                 return Readiness(True, False, exc.code)
+            if web and not self._chat.web_enabled:
+                return Readiness(True, False, "WEB_SEARCH_NOT_READY")
             return Readiness(True, True, None)
 
 
 async def _start(
-    stack: AsyncExitStack, cfg: Settings, allowed: bool, checkpoint_sqlite: bool = False
+    stack: AsyncExitStack,
+    cfg: Settings,
+    allowed: bool,
+    checkpoint_sqlite: bool = False,
+    allow_web_search: bool = False,
 ) -> ChatRuntime:
     mongo = ExitStack()
     stack.push_async_callback(asyncio.to_thread, mongo.close)
@@ -209,10 +216,26 @@ async def _start(
         try:
             check_tracing()
             service = await asyncio.to_thread(_search, resources, cfg, storage, client)
-            options = {"checkpoint_sqlite": True} if checkpoint_sqlite is True else {}
-            agent = await chat.enter_async_context(
-                retrieval_agent(cfg, service, allow_remote_context=True, **options)
+            options: dict[str, Any] = (
+                {"checkpoint_sqlite": True} if checkpoint_sqlite is True else {}
             )
+            web = None
+            if allow_web_search is True:
+                try:
+                    web = TavilySearch(
+                        cfg.tavily, allow_remote_context=allowed, allow_web_search=True
+                    )
+                except Exception:
+                    # 可选搜索商初始化失败只关闭网页功能，不泄漏异常详情。
+                    web = None
+                else:
+                    chat.push_async_callback(web.aclose)
+            manager = (
+                retrieval_agent(cfg, service, allow_remote_context=True, web_port=web, **options)
+                if web is not None
+                else retrieval_agent(cfg, service, allow_remote_context=True, **options)
+            )
+            agent = await chat.enter_async_context(manager)
             checkpoint = agent.checkpoint if checkpoint_sqlite is True else None
             if checkpoint_sqlite is True and checkpoint is None:
                 raise Unavailable()
@@ -247,19 +270,31 @@ async def _start(
             except Unavailable:
                 raise ConversationError("问答服务未就绪", code="CHAT_NOT_READY") from None
 
-        bound = ChatService(repo, user_id=user, agent=agent, preflight=preflight)
+        bound = ChatService(
+            repo,
+            user_id=user,
+            agent=agent,
+            preflight=preflight,
+            web_enabled=web is not None and agent.web_enabled,
+        )
         stack.push_async_callback(chat.pop_all().aclose)
         return ChatRuntime(bound, client, check, None, require_search=agent.require_search)
 
 
 @asynccontextmanager
 async def open_chat_runtime(
-    settings: Settings, *, allow_remote_context: bool = False, checkpoint_sqlite: bool = False
+    settings: Settings,
+    *,
+    allow_remote_context: bool = False,
+    checkpoint_sqlite: bool = False,
+    allow_web_search: bool = False,
 ) -> AsyncIterator[ChatRuntime]:
     """在启动或关闭期间收到取消时，仍等待同步资源登记或释放完毕。"""
     stack = AsyncExitStack()
     try:
         options = {"checkpoint_sqlite": True} if checkpoint_sqlite is True else {}
+        if allow_web_search is True:
+            options["allow_web_search"] = True
         runtime = await _protected(_start(stack, settings, allow_remote_context, **options))
         stack.push_async_callback(runtime._idle.wait)
         try:

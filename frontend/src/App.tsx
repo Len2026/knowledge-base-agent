@@ -1,3 +1,4 @@
+import { web } from "./api/scope";
 import { useState, useEffect, useLayoutEffect, useRef } from "react";
 import { motion } from "motion/react";
 import {
@@ -117,6 +118,29 @@ export function App() {
       aria-label="会话列表"
     >
       <Logo />
+      <div
+        className="flex gap-1 rounded-xl border border-line p-1 text-sm"
+        aria-label="会话来源"
+      >
+        {([false, true] as const).map((mode) => (
+          <a
+            key={String(mode)}
+            href={mode ? "/?scope=web" : "/"}
+            aria-current={mode === web ? "true" : undefined}
+            className={
+              "flex-1 text-center rounded-lg py-2 " +
+              (mode === web
+                ? "bg-primary text-white"
+                : "text-muted hover:bg-card")
+            }
+            onClick={(event) => {
+              if (mode === web) event.preventDefault();
+            }}
+          >
+            {mode ? "网页搜索" : "个人知识库"}
+          </a>
+        ))}
+      </div>
       <Button disabled={!enabled} onClick={createNew}>
         <Plus />
         新建会话
@@ -189,7 +213,7 @@ export function App() {
       </div>
       <div className="border-t border-line pt-4 text-xs flex items-center gap-2 text-muted">
         <Layers3 size={16} />
-        个人知识库 · 本机连接
+        {web ? "网页搜索 · 每轮独立" : "个人知识库 · 本机连接"}
       </div>
     </nav>
   );
@@ -228,7 +252,7 @@ export function App() {
             </Button>
           )}
           <h1 className="truncate font-semibold flex-1">
-            {selected?.title ?? "个人知识库"}
+            {selected?.title ?? (web ? "网页搜索" : "个人知识库")}
           </h1>
           <Health />
         </header>
@@ -243,14 +267,18 @@ export function App() {
             role="status"
           >
             {h.isError
-              ? "无法连接本机服务，请检查后重新连接"
+              ? web
+                ? "网页模式不可用，请检查服务版本与连接"
+                : "无法连接本机服务，请检查后重新连接"
               : !ready
                 ? "正在检查服务…"
                 : !enabled
                   ? "会话服务不可用"
-                  : ready.code === "REMOTE_CONTEXT_DENIED"
-                    ? "可查看历史，问答未启用"
-                    : "问答暂不可用，请检查服务配置"}
+                  : ready.code === "WEB_SEARCH_NOT_READY"
+                    ? "可查看网页历史，搜索服务未启用"
+                    : ready.code === "REMOTE_CONTEXT_DENIED"
+                      ? "可查看历史，问答未启用"
+                      : "问答暂不可用，请检查服务配置"}
           </div>
         )}
         {selected ? (
@@ -279,7 +307,9 @@ export function App() {
                 从一个问题开始
               </h2>
               <p className="my-5 text-muted text-sm leading-7">
-                在个人知识库中查找答案，沿着引用回到资料摘录。
+                {web
+                  ? "每轮只搜索当前问题，可通过引用查看网页摘要。"
+                  : "在个人知识库中查找答案，沿着引用回到资料摘录。"}
               </p>
               <Button onClick={createNew} disabled={!enabled}>
                 <NotebookPen />
